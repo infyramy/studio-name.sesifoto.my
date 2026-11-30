@@ -2173,6 +2173,7 @@ function mapPackageChainStartsToSlots(
   starts: Array<{
     startTime: string;
     available: boolean;
+    unavailableReason?: "occupancy" | "break" | "chain";
     chain: Array<{
       themeId: string;
       sequence: number;
@@ -2202,33 +2203,61 @@ function mapPackageChainStartsToSlots(
       0,
     );
 
-  // Do NOT re-enable API-unavailable starts as follow-ons of earlier bookable
-  // chains. That made occupied starts (e.g. 17:00 while T1@17:00 is held) look
-  // free because an earlier start (16:30) still listed 17:00 as a segment time.
+  // Follow-on segment time → parent bookable chain (e.g. 12:30 → 12:00).
+  // Only snap when API says the blocked start is NOT first-theme occupancy
+  // (hold/booking). Occupied 17:00 must stay locked; break/chain holes may snap.
+  const chainByFollowOnStart = new Map<
+    string,
+    (typeof starts)[number]
+  >();
+  for (const row of bookableRows) {
+    const firstKey = normalizeHm(row.chain[0]?.startTime || row.startTime);
+    for (const seg of row.chain) {
+      const key = normalizeHm(seg.startTime);
+      if (!key || key === firstKey) continue;
+      if (!chainByFollowOnStart.has(key)) {
+        chainByFollowOnStart.set(key, row);
+      }
+    }
+  }
+
   return starts.map((row) => {
     const first = row.chain[0];
     const last = row.chain[row.chain.length - 1];
     const forwardBookable = row.available !== false && !!row.chain?.length;
+    const maySnapToEarlier =
+      !forwardBookable && row.unavailableReason !== "occupancy";
+    const parentViaFollowOn = maySnapToEarlier
+      ? chainByFollowOnStart.get(normalizeHm(row.startTime))
+      : undefined;
+    const resolved = forwardBookable ? row : parentViaFollowOn || null;
+    const isSelectable = !!resolved;
+    const resolvedFirst = resolved?.chain?.[0];
+    const resolvedLast = resolved?.chain?.[resolved.chain.length - 1];
     const chainWindow =
-      first && last
+      resolvedFirst && resolvedLast
         ? Math.max(
             0,
-            timeToMinutes(last.endTime) - timeToMinutes(first.startTime),
+            timeToMinutes(resolvedLast.endTime) -
+              timeToMinutes(resolvedFirst.startTime),
           )
         : 0;
-    const totalMins = forwardBookable
+    const totalMins = isSelectable
       ? chainWindow || packageWindowMinutes
       : packageWindowMinutes;
     return {
       id: `chain-start-${row.startTime}`,
       start: row.startTime,
-      end: last?.endTime || first?.endTime || row.startTime,
-      available: forwardBookable,
+      end: isSelectable
+        ? resolvedLast?.endTime || row.startTime
+        : first?.endTime || row.startTime,
+      available: isSelectable,
       price: 0,
       isSpecialPricing: false,
-      chain: forwardBookable ? row : null,
+      chain: resolved,
       chainTotalMinutes: totalMins,
-      entersViaFollowOn: false,
+      entersViaFollowOn: !!parentViaFollowOn,
+      unavailableReason: row.unavailableReason,
     };
   });
 }

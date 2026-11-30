@@ -337,6 +337,7 @@ export const api = {
     starts: Array<{
       startTime: string;
       available: boolean;
+      unavailableReason?: "occupancy" | "break" | "chain";
       chain: Array<{
         themeId: string;
         sequence: number;
@@ -362,6 +363,12 @@ export const api = {
       starts: (data?.starts || []).map((row: any) => ({
         startTime: row.startTime,
         available: row.available !== false,
+        unavailableReason:
+          row.unavailableReason === "occupancy" ||
+          row.unavailableReason === "break" ||
+          row.unavailableReason === "chain"
+            ? row.unavailableReason
+            : undefined,
         chain: (row.chain || []).map((seg: any) => ({
           themeId: seg.themeId,
           sequence: seg.sequence,
