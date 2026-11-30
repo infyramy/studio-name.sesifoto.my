@@ -289,28 +289,43 @@ export const api = {
   async getBookingPackages(slug?: string): Promise<BookingPackage[]> {
     const studioSlug = slug || getStudioSlug();
     const data = await apiFetch(`/public/studio/${studioSlug}/packages`);
-    return (data || []).map((pkg: any) => ({
-      id: pkg.id,
-      name: pkg.name,
-      descriptionShort: pkg.descriptionShort ?? null,
-      images: Array.isArray(pkg.images) ? pkg.images : [],
-      basePrice: Number(pkg.basePrice) || 0,
-      depositAmount:
-        pkg.depositAmount != null ? Number(pkg.depositAmount) : null,
-      timingMode:
-        pkg.timingMode === "continuous" ? ("continuous" as const) : ("separated" as const),
-      allowThemeReorder:
-        pkg.timingMode === "continuous" ? !!pkg.allowThemeReorder : false,
-      sortOrder: pkg.sortOrder ?? 0,
-      themes: (pkg.themes || []).map((t: any) => ({
+    return (data || []).map((pkg: any) => {
+      const themes = (pkg.themes || []).map((t: any) => ({
         themeId: t.themeId,
         sequence: t.sequence,
         name: t.name,
         durationMinutes: t.durationMinutes,
         basePax: t.basePax,
         images: Array.isArray(t.images) ? t.images : [],
-      })),
-    }));
+      }));
+      const fallbackBasePax =
+        themes.length > 0
+          ? Math.min(...themes.map((t: { basePax: number }) => t.basePax || 1))
+          : 1;
+      return {
+        id: pkg.id,
+        name: pkg.name,
+        descriptionShort: pkg.descriptionShort ?? null,
+        images: Array.isArray(pkg.images) ? pkg.images : [],
+        basePrice: Number(pkg.basePrice) || 0,
+        depositAmount:
+          pkg.depositAmount != null ? Number(pkg.depositAmount) : null,
+        basePax: Number(pkg.basePax) || fallbackBasePax,
+        strictMaxPeople: !!pkg.strictMaxPeople,
+        maxTotalPeople:
+          pkg.maxTotalPeople != null ? Number(pkg.maxTotalPeople) : null,
+        extraPaxPrice:
+          pkg.extraPaxPrice != null ? Number(pkg.extraPaxPrice) : null,
+        timingMode:
+          pkg.timingMode === "continuous"
+            ? ("continuous" as const)
+            : ("separated" as const),
+        allowThemeReorder:
+          pkg.timingMode === "continuous" ? !!pkg.allowThemeReorder : false,
+        sortOrder: pkg.sortOrder ?? 0,
+        themes,
+      };
+    });
   },
 
   async getPackageChainSlots(

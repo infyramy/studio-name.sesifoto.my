@@ -2202,57 +2202,33 @@ function mapPackageChainStartsToSlots(
       0,
     );
 
-  // Follow-on segment time → parent bookable chain (e.g. 12:30 → 12:00 chain)
-  const chainByFollowOnStart = new Map<
-    string,
-    (typeof starts)[number]
-  >();
-  for (const row of bookableRows) {
-    const firstKey = normalizeHm(row.chain[0]?.startTime || row.startTime);
-    for (const seg of row.chain) {
-      const key = normalizeHm(seg.startTime);
-      if (!key || key === firstKey) continue;
-      if (!chainByFollowOnStart.has(key)) {
-        chainByFollowOnStart.set(key, row);
-      }
-    }
-  }
-
+  // Do NOT re-enable API-unavailable starts as follow-ons of earlier bookable
+  // chains. That made occupied starts (e.g. 17:00 while T1@17:00 is held) look
+  // free because an earlier start (16:30) still listed 17:00 as a segment time.
   return starts.map((row) => {
     const first = row.chain[0];
     const last = row.chain[row.chain.length - 1];
-    const forwardBookable = row.available !== false;
-    const parentViaFollowOn = !forwardBookable
-      ? chainByFollowOnStart.get(normalizeHm(row.startTime))
-      : undefined;
-    // Enable times that cannot start forward but belong to an earlier bookable chain
-    const resolved = forwardBookable ? row : parentViaFollowOn || null;
-    const isSelectable = !!resolved;
-    const resolvedFirst = resolved?.chain?.[0];
-    const resolvedLast = resolved?.chain?.[resolved.chain.length - 1];
+    const forwardBookable = row.available !== false && !!row.chain?.length;
     const chainWindow =
-      resolvedFirst && resolvedLast
+      first && last
         ? Math.max(
             0,
-            timeToMinutes(resolvedLast.endTime) -
-              timeToMinutes(resolvedFirst.startTime),
+            timeToMinutes(last.endTime) - timeToMinutes(first.startTime),
           )
         : 0;
-    const totalMins = isSelectable
+    const totalMins = forwardBookable
       ? chainWindow || packageWindowMinutes
       : packageWindowMinutes;
     return {
       id: `chain-start-${row.startTime}`,
       start: row.startTime,
-      end: isSelectable
-        ? resolvedLast?.endTime || row.startTime
-        : first?.endTime || row.startTime,
-      available: isSelectable,
+      end: last?.endTime || first?.endTime || row.startTime,
+      available: forwardBookable,
       price: 0,
       isSpecialPricing: false,
-      chain: resolved,
+      chain: forwardBookable ? row : null,
       chainTotalMinutes: totalMins,
-      entersViaFollowOn: !!parentViaFollowOn,
+      entersViaFollowOn: false,
     };
   });
 }
@@ -3993,14 +3969,22 @@ const handleChangeTheme = async () => {
 // Maximum pax allowed based on theme / package settings
 const maxPax = computed(() => {
   if (isPackageMode.value && activePackage.value) {
-    if (activePackage.value.strictMaxPeople) {
-      return activePackage.value.basePax || 1;
+    const pkg = activePackage.value;
+    if (pkg.strictMaxPeople) {
+      return pkg.basePax || 1;
     }
-    return (
-      activePackage.value.maxTotalPeople ||
-      activePackage.value.basePax ||
-      1
-    );
+    if (pkg.maxTotalPeople != null && pkg.maxTotalPeople > 0) {
+      return pkg.maxTotalPeople;
+    }
+    // Extras allowed but max unset: fall back to lowest theme capacity
+    if (packageThemes.value.length > 0) {
+      const limits = packageThemes.value.map((meta) => {
+        const theme = resolveTheme(studioStore.themes, meta.themeId);
+        return theme ? maxPaxForTheme(theme) : pkg.basePax || 1;
+      });
+      return Math.max(pkg.basePax || 1, Math.min(...limits));
+    }
+    return pkg.basePax || 1;
   }
 
   if (!selectedTheme.value) return 1;
