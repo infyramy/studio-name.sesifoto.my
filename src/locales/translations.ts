@@ -473,7 +473,6 @@ export const translationsBM: Translations = {
   addToCartConfirm: "Tambah ke troli?",
   addToCartMessage: "Item ini akan ditempah selama {duration} minit.",
   slotReserved: "Slot Ditempah",
-  slotReservedFor: "Ditempah untuk",
   reservationExpires: "Tempahan tamat dalam",
   reservationExpired: "Tempahan Tamat Tempoh",
   reservationExpiredMessage:
@@ -995,7 +994,6 @@ export const translationsEN: Translations = {
   addToCartConfirm: "Add to cart?",
   addToCartMessage: "This item will be reserved for {duration} minutes.",
   slotReserved: "Slot Reserved",
-  slotReservedFor: "Reserved for",
   reservationExpires: "Reservation expires in",
   reservationExpired: "Reservation Expired",
   reservationExpiredMessage:

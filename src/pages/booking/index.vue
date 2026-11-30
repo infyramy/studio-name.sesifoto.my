@@ -2068,6 +2068,9 @@ const processTimeSlots = (slots: any[], dateStr: string) => {
       // Keep continuous chain payload so selectSlot can lock all themes
       chain: slot.chain,
       chainTotalMinutes: slot.chainTotalMinutes,
+      // Break/chain hole snap (must survive processTimeSlots)
+      entersViaFollowOn: !!slot.entersViaFollowOn,
+      unavailableReason: slot.unavailableReason,
       originalSlot: slot,
     };
   });
@@ -2164,6 +2167,7 @@ function slotRawStart(slot: any): string {
     slot?.originalSlot?.start ||
     slot?.originalSlot?.startTime ||
     slot?.segmentStart ||
+    slot?.start ||
     "";
   return normalizeHm(typeof raw === "string" ? raw : "");
 }
@@ -2203,35 +2207,57 @@ function mapPackageChainStartsToSlots(
       0,
     );
 
-  // Follow-on segment time → parent bookable chain (e.g. 12:30 → 12:00).
-  // Only snap when API says the blocked start is NOT first-theme occupancy
-  // (hold/booking). Occupied 17:00 must stay locked; break/chain holes may snap.
-  const chainByFollowOnStart = new Map<
-    string,
-    (typeof starts)[number]
-  >();
-  for (const row of bookableRows) {
-    const firstKey = normalizeHm(row.chain[0]?.startTime || row.startTime);
-    for (const seg of row.chain) {
-      const key = normalizeHm(seg.startTime);
-      if (!key || key === firstKey) continue;
-      if (!chainByFollowOnStart.has(key)) {
-        chainByFollowOnStart.set(key, row);
+  // FE fallback when API has not remapped yet: break/chain holes snap to
+  // nearest earlier bookable start, but never across an occupancy gap.
+  // Prefer API remap (available:true + earlier chain already attached).
+  const occupancyMins = new Set(
+    starts
+      .filter((row) => row.unavailableReason === "occupancy")
+      .map((row) =>
+        timeToMinutes(normalizeHm(row.startTime) || row.startTime),
+      ),
+  );
+
+  const previousBookable = (startTime: string) => {
+    const target = timeToMinutes(normalizeHm(startTime) || startTime);
+    let best: (typeof starts)[number] | null = null;
+    for (const row of bookableRows) {
+      const mins = timeToMinutes(normalizeHm(row.startTime) || row.startTime);
+      if (mins >= target) continue;
+      // Block snap if any occupancy sits between candidate and this chip
+      let blocked = false;
+      for (const occ of occupancyMins) {
+        if (occ > mins && occ < target) {
+          blocked = true;
+          break;
+        }
+      }
+      if (blocked) continue;
+      if (!best || mins > timeToMinutes(normalizeHm(best.startTime) || best.startTime)) {
+        best = row;
       }
     }
-  }
+    return best;
+  };
 
   return starts.map((row) => {
     const first = row.chain[0];
     const last = row.chain[row.chain.length - 1];
     const forwardBookable = row.available !== false && !!row.chain?.length;
+    // API remap already attached an earlier chain while keeping this chip's
+    // clock (startTime 12:30, chain starts 12:00). Treat as selectable.
+    const chainStartsEarlier =
+      forwardBookable &&
+      !!first &&
+      normalizeHm(first.startTime) !== normalizeHm(row.startTime);
+    // Snap only chain-fit holes (pre-break / end-of-day). Break-window chips
+    // stay disabled in UI. Occupancy never snaps.
     const maySnapToEarlier =
-      !forwardBookable && row.unavailableReason !== "occupancy";
-    const parentViaFollowOn = maySnapToEarlier
-      ? chainByFollowOnStart.get(normalizeHm(row.startTime))
-      : undefined;
-    const resolved = forwardBookable ? row : parentViaFollowOn || null;
-    const isSelectable = !!resolved;
+      !forwardBookable && row.unavailableReason === "chain";
+    const snapParent = maySnapToEarlier
+      ? previousBookable(row.startTime)
+      : null;
+    const resolved = forwardBookable ? row : snapParent;
     const resolvedFirst = resolved?.chain?.[0];
     const resolvedLast = resolved?.chain?.[resolved.chain.length - 1];
     const chainWindow =
@@ -2242,21 +2268,26 @@ function mapPackageChainStartsToSlots(
               timeToMinutes(resolvedFirst.startTime),
           )
         : 0;
-    const totalMins = isSelectable
-      ? chainWindow || packageWindowMinutes
-      : packageWindowMinutes;
+    const totalMins =
+      forwardBookable || snapParent
+        ? chainWindow || packageWindowMinutes
+        : packageWindowMinutes;
+    const isSnapSelectable = !!snapParent || chainStartsEarlier;
     return {
       id: `chain-start-${row.startTime}`,
       start: row.startTime,
-      end: isSelectable
-        ? resolvedLast?.endTime || row.startTime
-        : first?.endTime || row.startTime,
-      available: isSelectable,
+      end: forwardBookable
+        ? resolvedLast?.endTime || last?.endTime || row.startTime
+        : snapParent
+          ? resolvedLast?.endTime || row.startTime
+          : first?.endTime || row.startTime,
+      // Snap targets are selectable (look available). Occupancy stays false.
+      available: forwardBookable || !!snapParent,
       price: 0,
       isSpecialPricing: false,
       chain: resolved,
       chainTotalMinutes: totalMins,
-      entersViaFollowOn: !!parentViaFollowOn,
+      entersViaFollowOn: isSnapSelectable,
       unavailableReason: row.unavailableReason,
     };
   });
@@ -2413,7 +2444,9 @@ function chainSegmentGapMinutes(
 }
 
 const selectSlot = (slot: any) => {
-  if (!slot.available) return;
+  // Break/chain hole: entersViaFollowOn snaps to previous bookable start.
+  // Occupancy stays disabled (no entersViaFollowOn).
+  if (!slot.available && !slot.entersViaFollowOn) return;
   if (isContinuousPackage.value && slot.isChainFollowOn) return;
 
   if (isMultipleSlotEnabled.value) {
@@ -2433,7 +2466,7 @@ const selectSlot = (slot: any) => {
     const chain = slot.chain || slot.originalSlot?.chain;
     if (isContinuousPackage.value && chain) {
       setSelectedChain(chain);
-      // Selecting a follow-on time (e.g. 12:30) snaps to the real chain start (12:00)
+      // 12:30 hole → select previous start chip (e.g. 12:00)
       const startKey = normalizeHm(
         chain.startTime || chain.chain?.[0]?.startTime || "",
       );
@@ -2441,6 +2474,27 @@ const selectSlot = (slot: any) => {
         ? timeSlots.value.find((s) => slotRawStart(s) === startKey)
         : null;
       selectedSlot.value = startChip || slot;
+    } else if (
+      isContinuousPackage.value &&
+      slot.entersViaFollowOn &&
+      !slot.available
+    ) {
+      // Fallback: nearest earlier available chip in the grid
+      const targetMins = timeToMinutes(slotRawStart(slot) || "00:00");
+      const prev = [...timeSlots.value]
+        .filter((s) => s.available && !s.isChainFollowOn)
+        .filter(
+          (s) => timeToMinutes(slotRawStart(s) || "00:00") < targetMins,
+        )
+        .sort(
+          (a, b) =>
+            timeToMinutes(slotRawStart(b) || "00:00") -
+            timeToMinutes(slotRawStart(a) || "00:00"),
+        )[0];
+      if (prev) {
+        selectSlot(prev);
+        return;
+      }
     } else {
       selectedSlot.value = slot;
       setSelectedChain(null);
@@ -5753,16 +5807,21 @@ watch(
                       v-for="slot in section.slots"
                       :key="slot.id"
                       type="button"
-                      :disabled="!slot.available || !!slot.isChainFollowOn"
+                      :disabled="
+                        (!slot.available && !slot.entersViaFollowOn) ||
+                        !!slot.isChainFollowOn
+                      "
                       :title="
                         slot.isChainFollowOn
                           ? undefined
-                          : slot.available
+                          : slot.available || slot.entersViaFollowOn
                             ? undefined
                             : t('slotUnavailableHint')
                       "
                       :aria-label="
-                        slot.available || slot.isChainFollowOn
+                        slot.available ||
+                        slot.entersViaFollowOn ||
+                        slot.isChainFollowOn
                           ? undefined
                           : `${slot.start}${slot.end ? ` - ${slot.end}` : ''}: ${t('slotUnavailableHint')}`
                       "
@@ -5771,7 +5830,9 @@ watch(
                       :class="
                         isTimingOptionSelected(slot)
                           ? 'bk-slot-chip--selected'
-                          : !slot.available && !slot.isChainFollowOn
+                          : !slot.available &&
+                              !slot.entersViaFollowOn &&
+                              !slot.isChainFollowOn
                             ? 'bk-slot-chip--disabled'
                             : 'bk-slot-chip--idle'
                       "

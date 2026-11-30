@@ -446,7 +446,6 @@ export type TranslationKey =
   | "addToCartConfirm"
   | "addToCartMessage"
   | "slotReserved"
-  | "slotReservedFor"
   | "reservationExpires"
   | "reservationExpired"
   | "reservationExpiredMessage"
