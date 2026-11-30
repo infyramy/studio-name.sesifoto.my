@@ -1654,40 +1654,112 @@ function extrasTotalForTheme(
   return extra * (theme.extra_pax_price || 0) + addonsCost;
 }
 
-/** Copy current pax/addons onto remaining continuous package sessions. */
-async function applyCurrentDetailsToRemainingPackageThemes(source: {
+function packageBasePax(): number {
+  return activePackage.value?.basePax || selectedTheme.value?.base_pax || 1;
+}
+
+function packageExtraPaxPrice(): number {
+  return activePackage.value?.extraPaxPrice || 0;
+}
+
+function extrasTotalForPackage(
+  pax: number,
+  addons: Record<string, number>,
+): number {
+  const extra = Math.max(0, pax - packageBasePax());
+  let addonsCost = 0;
+  for (const [id, qty] of Object.entries(addons)) {
+    const addon = studioStore.addons.find((a) => a.id === id);
+    if (addon && qty > 0) addonsCost += addon.price * qty;
+  }
+  return extra * packageExtraPaxPrice() + addonsCost;
+}
+
+/** Package-level pax/addons: charge extras on seq 1 only; mirror pax on all sets. */
+async function applyPackageLevelDetailsToAllSessions(source: {
   pax: number;
   addons: Record<string, number>;
 }) {
-  const currentSeq = currentPackageTheme.value?.sequence ?? 0;
-  const remaining = packageThemes.value.filter((t) => t.sequence > currentSeq);
+  const primaryMeta = packageThemes.value[0];
+  if (!primaryMeta) return;
 
-  for (const meta of remaining) {
-    const theme = resolveTheme(studioStore.themes, meta.themeId);
-    if (!theme) continue;
+  const pricingTheme =
+    resolveTheme(studioStore.themes, primaryMeta.themeId) ||
+    selectedTheme.value;
+  if (!pricingTheme) return;
 
-    await studioStore.loadAddonsForTheme(theme.id);
-    const pax = clampPackagePax(theme, source.pax);
-    const addons = filterAddonsForLoadedTheme(source.addons);
+  await studioStore.loadAddonsForTheme(pricingTheme.id);
+  const packageMax = activePackage.value?.strictMaxPeople
+    ? packageBasePax()
+    : activePackage.value?.maxTotalPeople ||
+      Math.min(
+        ...packageThemes.value.map((meta) => {
+          const theme = resolveTheme(studioStore.themes, meta.themeId);
+          return theme ? maxPaxForTheme(theme) : source.pax;
+        }),
+      );
+  const pax = Math.min(Math.max(1, source.pax), packageMax || source.pax);
+  const addons = filterAddonsForLoadedTheme(source.addons);
+  const extras = extrasTotalForPackage(pax, addons);
+
+  for (const meta of packageThemes.value) {
+    const theme =
+      resolveTheme(studioStore.themes, meta.themeId) || pricingTheme;
     const existing = completedSessions.value.find(
       (s) => s.sequence === meta.sequence,
     );
     if (!existing) continue;
 
+    const isPrimary = meta.sequence === 1;
     stashCurrentSession({
       ...existing,
       theme,
       pax,
-      addons,
-      extrasTotal: extrasTotalForTheme(theme, pax, addons),
+      addons: isPrimary ? { ...addons } : {},
+      extrasTotal: isPrimary ? extras : 0,
     });
   }
+}
 
-  currentSequenceIndex.value = Math.max(0, packageThemes.value.length - 1);
-  const lastMeta = packageThemes.value[currentSequenceIndex.value];
-  if (lastMeta) {
-    await loadPackageThemeOntoForm(lastMeta.sequence);
-  }
+function stashPackageScheduleDraft() {
+  if (!selectedTheme.value || !selectedDate.value) return null;
+  const slot =
+    confirmedSlot.value ||
+    selectedSlot.value ||
+    (confirmedSlots.value[0] ?? null);
+  if (!slot) return null;
+  const sequence =
+    currentPackageTheme.value?.sequence ?? currentSequenceIndex.value + 1;
+  const draft: PackageSessionDraft = {
+    theme: selectedTheme.value,
+    sequence,
+    date: selectedDate.value,
+    slot,
+    pax: selectedTheme.value.base_pax || 1,
+    addons: {},
+    hold: slot.hold,
+    extrasTotal: 0,
+  };
+  stashCurrentSession(draft);
+  return draft;
+}
+
+async function enterPackageDetailsStep() {
+  const primaryMeta = packageThemes.value[0];
+  if (!primaryMeta) return;
+  const theme = resolveTheme(studioStore.themes, primaryMeta.themeId);
+  if (!theme) return;
+
+  currentSequenceIndex.value = 0;
+  selectedTheme.value = theme;
+  await studioStore.loadAddonsForTheme(theme.id);
+
+  const existing = completedSessions.value.find((s) => s.sequence === 1);
+  paxCount.value =
+    existing?.pax || activePackage.value?.basePax || theme.base_pax || 1;
+  selectedAddons.value = existing?.addons ? { ...existing.addons } : {};
+  currentStep.value = 3;
+  window.scrollTo({ top: 0, behavior: "smooth" });
 }
 
 function canEditPackageSet(sequence: number): boolean {
@@ -1793,15 +1865,8 @@ async function beginNextPackageTheme() {
   selectedSlots.value = [];
   await studioStore.loadAddonsForTheme(theme.id);
 
-  if (packageDetailsTemplate.value) {
-    paxCount.value = clampPackagePax(theme, packageDetailsTemplate.value.pax);
-    selectedAddons.value = filterAddonsForLoadedTheme(
-      packageDetailsTemplate.value.addons,
-    );
-  } else {
-    paxCount.value = theme.base_pax;
-    selectedAddons.value = {};
-  }
+  paxCount.value = theme.base_pax;
+  selectedAddons.value = {};
 
   if (isContinuousPackage.value && selectedChain.value) {
     const seg = selectedChain.value.chain.find(
@@ -1839,17 +1904,31 @@ async function beginNextPackageTheme() {
   return true;
 }
 
+async function editPackageDetailsFromSummary() {
+  if (!isPackageMode.value || !activePackage.value) return;
+  packageEditReturnStep.value = currentStep.value;
+  await enterPackageDetailsStep();
+}
+
 async function editPackageSession(sequence: number) {
   if (!isPackageMode.value || !activePackage.value) return;
   if (!canEditPackageSet(sequence)) return;
-  if (sequence === currentPackageTheme.value?.sequence && currentStep.value === 3) {
+
+  // Continuous schedule is locked; summary edits go to package-level pax/addons
+  if (isContinuousPackage.value) {
+    await editPackageDetailsFromSummary();
     return;
   }
 
-  // Save in-progress details before jumping to another set
+  if (sequence === currentPackageTheme.value?.sequence && currentStep.value === 2) {
+    return;
+  }
+
   if (currentStep.value === 3) {
-    const draft = buildCurrentPackageDraft();
-    if (draft) stashCurrentSession(draft);
+    await applyPackageLevelDetailsToAllSessions({
+      pax: paxCount.value,
+      addons: { ...selectedAddons.value },
+    });
   } else {
     packageEditReturnStep.value = currentStep.value;
   }
@@ -3005,10 +3084,14 @@ const nextStep = async () => {
 
       const firstSeg = chainWithHolds.chain[0];
       const firstHold = batchHolds[0];
+      // Do not spread selectedSlot: its originalSlot.end is the full chain window
+      // end, which later poisoned batch checkout via parseSlotTime.
       confirmedSlot.value = {
-        ...selectedSlot.value,
+        id: `chain-${firstSeg?.themeId}-${firstSeg?.startTime}`,
         start: firstSeg?.startTime,
         end: firstSeg?.endTime,
+        available: true,
+        price: 0,
         hold: firstHold,
       };
       holdExpiresAt.value = new Date(
@@ -3040,7 +3123,7 @@ const nextStep = async () => {
         });
       }
 
-      currentStep.value++;
+      await enterPackageDetailsStep();
     } catch (error: any) {
       try {
         await api.releaseSessionHolds(getSessionId());
@@ -3203,6 +3286,18 @@ const nextStep = async () => {
 
         startHoldCountdown();
 
+        // Separated package: schedule each set, then one shared pax/addons step
+        if (isPackageMode.value && !isContinuousPackage.value) {
+          stashPackageScheduleDraft();
+          if (!isLastPackageTheme.value) {
+            advanceSequence();
+            await beginNextPackageTheme();
+            return;
+          }
+          await enterPackageDetailsStep();
+          return;
+        }
+
         currentStep.value++;
       } catch (error: any) {
         if (error.message === "SLOT_NO_LONGER_AVAILABLE") {
@@ -3263,6 +3358,24 @@ const nextStep = async () => {
     return;
   }
 
+  // Cart mode + separated package: schedule each set, then one pax/addons step
+  if (
+    currentStep.value === 2 &&
+    isCartModeEnabled.value &&
+    isPackageMode.value &&
+    !isContinuousPackage.value
+  ) {
+    if (!selectedSlot.value || !selectedDate.value) return;
+    stashPackageScheduleDraft();
+    if (!isLastPackageTheme.value) {
+      advanceSequence();
+      await beginNextPackageTheme();
+      return;
+    }
+    await enterPackageDetailsStep();
+    return;
+  }
+
   // Validate customer form before proceeding from customer info step
   if (
     (isCartModeEnabled.value && currentStep.value === 5) ||
@@ -3274,44 +3387,17 @@ const nextStep = async () => {
   }
 
   if (currentStep.value < maxStep) {
-    // Package wizard: after pax/addons, stash session and continue next theme
+    // Package wizard: one shared pax/addons step for the whole package
     if (isPackageMode.value && currentStep.value === 3) {
-      const draft = buildCurrentPackageDraft();
-      if (!draft) return;
-      stashCurrentSession(draft);
+      await applyPackageLevelDetailsToAllSessions({
+        pax: paxCount.value,
+        addons: { ...selectedAddons.value },
+      });
 
-      // Editing a theme from summary/customer: save and return
       if (packageEditReturnStep.value != null) {
         applySameDetailsToRemainingSets.value = false;
+        packageDetailsTemplate.value = null;
         returnFromPackageSessionEdit();
-        return;
-      }
-
-      if (!isLastPackageTheme.value) {
-        if (applySameDetailsToRemainingSets.value) {
-          // Back-to-back: remaining sessions already exist; apply and finish
-          if (isContinuousPackage.value && selectedChain.value) {
-            await applyCurrentDetailsToRemainingPackageThemes({
-              pax: draft.pax,
-              addons: draft.addons,
-            });
-            await finishPackageAfterAllThemeDetails();
-            return;
-          }
-
-          // Separated: remember details and prefill later theme steps
-          packageDetailsTemplate.value = {
-            pax: draft.pax,
-            addons: { ...draft.addons },
-          };
-          applySameDetailsToRemainingSets.value = false;
-          advanceSequence();
-          await beginNextPackageTheme();
-          return;
-        }
-
-        advanceSequence();
-        await beginNextPackageTheme();
         return;
       }
 
@@ -3432,19 +3518,20 @@ const nextStep = async () => {
                 quantity: quantity as number,
               }));
 
-            // Parse time from slot
-            const slotStart =
-              item.slot?.originalSlot?.start || item.slot?.start || "09:00";
-            const slotEnd =
-              item.slot?.originalSlot?.end || item.slot?.end || "09:30";
-            const startTime =
+            // Prefer top-level start/end. originalSlot.end on continuous chips is
+            // the full package window, not this theme's segment end.
+            const slotStart = item.slot?.start || item.slot?.originalSlot?.start || "09:00";
+            const slotEnd = item.slot?.end || item.slot?.originalSlot?.end || "09:30";
+            const startTime = normalizeHm(
               slotStart.includes("AM") || slotStart.includes("PM")
                 ? parseTime(slotStart)
-                : slotStart;
-            const endTime =
+                : slotStart,
+            );
+            const endTime = normalizeHm(
               slotEnd.includes("AM") || slotEnd.includes("PM")
                 ? parseTime(slotEnd)
-                : slotEnd;
+                : slotEnd,
+            );
 
             // Calculate proportional discount for this item
             const itemDiscount = calculateProportionalDiscount(i);
@@ -3520,41 +3607,45 @@ const nextStep = async () => {
     } else {
       // Single mode: Create booking(s)
       if (isPackageMode.value) {
-        // Continuous: never let buildCurrentPackageDraft overwrite stashed chain
-        // slot times (draft uses confirmedSlot from set 1 with the current sequence).
-        const draft = buildCurrentPackageDraft();
-        if (draft) {
-          const existing = completedSessions.value.find(
-            (s) => s.sequence === draft.sequence,
-          );
-          stashCurrentSession({
-            theme: existing?.theme || draft.theme,
-            sequence: draft.sequence,
-            date: existing?.date || draft.date,
-            slot: existing?.slot || draft.slot,
-            pax: draft.pax,
-            addons: draft.addons,
-            hold: existing?.hold || draft.hold,
-            extrasTotal: draft.extrasTotal,
-          });
-        }
-        const sessions = isContinuousPackage.value
-          ? [...completedSessions.value].sort(
-              (a, b) => a.sequence - b.sequence,
-            )
-          : allSessionsIncludingCurrent(null);
+        await applyPackageLevelDetailsToAllSessions({
+          pax: paxCount.value,
+          addons: { ...selectedAddons.value },
+        });
+        const sessions = [...completedSessions.value].sort(
+          (a, b) => a.sequence - b.sequence,
+        );
         if (!activePackage.value || sessions.length === 0) return;
 
         isProcessingPayment.value = true;
         try {
+          const toApiTime = (raw: string | undefined, fallback: string) => {
+            const value = (raw || fallback).trim();
+            if (!value) return fallback;
+            const normalized = value.includes("AM") || value.includes("PM")
+              ? parseTime(value)
+              : value;
+            return normalizeHm(normalized) || fallback;
+          };
+
+          // Prefer top-level start/end (segment times). originalSlot.end on chain
+          // chips is the full package window end, not this theme's end.
           const parseSlotTime = (slot: any, key: "start" | "end") => {
-            const raw =
-              slot?.originalSlot?.[key] ||
-              slot?.[key] ||
-              (key === "start" ? "09:00" : "09:30");
-            return raw.includes("AM") || raw.includes("PM")
-              ? parseTime(raw)
-              : raw;
+            const fallback = key === "start" ? "09:00" : "09:30";
+            return toApiTime(
+              slot?.[key] || slot?.originalSlot?.[key],
+              fallback,
+            );
+          };
+
+          const chainSegTime = (
+            sequence: number,
+            key: "startTime" | "endTime",
+          ): string | null => {
+            const seg = selectedChain.value?.chain?.find(
+              (s) => s.sequence === sequence,
+            );
+            if (!seg?.[key]) return null;
+            return toApiTime(seg[key], key === "startTime" ? "09:00" : "09:30");
           };
 
           const batchRequest: BatchBookingRequest = {
@@ -3576,11 +3667,19 @@ const nextStep = async () => {
                 }));
               const rowBase =
                 session.sequence === 1 ? activePackage.value!.basePrice : 0;
+              const startTime =
+                (isContinuousPackage.value &&
+                  chainSegTime(session.sequence, "startTime")) ||
+                parseSlotTime(session.slot, "start");
+              const endTime =
+                (isContinuousPackage.value &&
+                  chainSegTime(session.sequence, "endTime")) ||
+                parseSlotTime(session.slot, "end");
               return {
                 theme_id: session.theme.id,
                 booking_date: session.date,
-                start_time: parseSlotTime(session.slot, "start"),
-                end_time: parseSlotTime(session.slot, "end"),
+                start_time: startTime,
+                end_time: endTime,
                 pax_count: session.pax,
                 selected_addons: addonsArray,
                 coupon_code: validatedCoupon.value?.code,
@@ -3785,23 +3884,6 @@ const prevStep = async () => {
       return;
     }
 
-    // Back-to-back package: from set N details, go to set N-1 details (keep holds)
-    if (
-      currentStep.value === 3 &&
-      isPackageMode.value &&
-      isContinuousPackage.value &&
-      selectedChain.value &&
-      currentSequenceIndex.value > 0
-    ) {
-      const draft = buildCurrentPackageDraft();
-      if (draft) stashCurrentSession(draft);
-      const prevMeta = packageThemes.value[currentSequenceIndex.value - 1];
-      if (prevMeta) {
-        await loadPackageThemeOntoForm(prevMeta.sequence);
-      }
-      return;
-    }
-
     // If going back from step 3 (Pax & Addons) to step 2 (Time) in single mode with active hold
     // ONLY show warning when going from step 3 to step 2
     if (
@@ -3848,16 +3930,9 @@ const prevStep = async () => {
       currentStep.value = 1;
     }
 
-    // Package continuous: returning to pax step should show the current set's saved details
-    if (
-      isPackageMode.value &&
-      isContinuousPackage.value &&
-      currentStep.value === 3
-    ) {
-      const meta = packageThemes.value[currentSequenceIndex.value];
-      if (meta && canEditPackageSet(meta.sequence)) {
-        await loadPackageThemeOntoForm(meta.sequence);
-      }
+    // Package: returning to pax step loads package-level details (seq 1 pricing)
+    if (isPackageMode.value && currentStep.value === 3) {
+      await enterPackageDetailsStep();
     }
   } else {
     router.back();
@@ -3915,8 +3990,19 @@ const handleChangeTheme = async () => {
 
 // Calculations
 
-// Maximum pax allowed based on theme settings
+// Maximum pax allowed based on theme / package settings
 const maxPax = computed(() => {
+  if (isPackageMode.value && activePackage.value) {
+    if (activePackage.value.strictMaxPeople) {
+      return activePackage.value.basePax || 1;
+    }
+    return (
+      activePackage.value.maxTotalPeople ||
+      activePackage.value.basePax ||
+      1
+    );
+  }
+
   if (!selectedTheme.value) return 1;
 
   // If strictMaxPeople is true, max is base_pax (no extra pax allowed)
@@ -3931,6 +4017,13 @@ const maxPax = computed(() => {
 });
 
 const extraPaxCost = computed(() => {
+  if (isPackageMode.value && activePackage.value) {
+    const extra = Math.max(
+      0,
+      paxCount.value - (activePackage.value.basePax || 0),
+    );
+    return extra * (activePackage.value.extraPaxPrice || 0);
+  }
   if (!selectedTheme.value) return 0;
   const extra = Math.max(
     0,
@@ -4179,6 +4272,11 @@ const packageCoverImage = computed(() => {
 });
 
 function sessionExtraPaxCost(session: PackageSessionDraft) {
+  if (session.sequence !== 1) return 0;
+  if (activePackage.value) {
+    const extra = Math.max(0, session.pax - (activePackage.value.basePax || 0));
+    return extra * (activePackage.value.extraPaxPrice || 0);
+  }
   const extra = Math.max(0, session.pax - (session.theme.base_pax || 0));
   return extra * (session.theme.extra_pax_price || 0);
 }
@@ -4325,20 +4423,15 @@ const cartDepositPerItem = computed(() => {
   });
 });
 
-/** Package deposit: seq-1 uses package deposit; later rows charge full extras now (matches API). */
-function packageDepositPayNow(sessions: {
+/** Package deposit: package deposit only (extras on seq 1 sit in balance, like normal). */
+function packageDepositPayNow(_sessions: {
   sequence: number;
   extrasTotal: number;
 }[]): number {
   if (!activePackage.value) return 0;
-  const pkgDeposit =
-    activePackage.value.depositAmount != null
-      ? activePackage.value.depositAmount
-      : activePackage.value.basePrice;
-  const trailingExtras = sessions
-    .filter((s) => s.sequence !== 1)
-    .reduce((sum, s) => sum + s.extrasTotal, 0);
-  return pkgDeposit + trailingExtras;
+  return activePackage.value.depositAmount != null
+    ? activePackage.value.depositAmount
+    : activePackage.value.basePrice;
 }
 
 function isPurePackageCartItems(
@@ -5750,22 +5843,14 @@ watch(
             class="space-y-6"
           >
             <div
-              v-if="isPackageMode && currentPackageTheme"
+              v-if="isPackageMode && activePackage"
               class="bk-package-set-indicator"
             >
               <p class="bk-package-set-badge">
-                {{
-                  t("packageSetOf")
-                    .replace("{n}", String(currentPackageTheme.sequence))
-                    .replace("{m}", String(packageThemes.length))
-                }}
+                {{ t("packagePaxTitle") }}
               </p>
               <h2 class="bk-package-set-title">
-                {{
-                  selectedTheme?.name ||
-                  currentPackageTheme.name ||
-                  t("packages")
-                }}
+                {{ activePackage.name }}
               </h2>
               <p class="bk-package-set-hint">
                 {{ t("packageSetPaxHint") }}
@@ -5811,38 +5896,7 @@ watch(
                       )
                     }}
                   </p>
-                  <component
-                    :is="
-                      canEditPackageSet(seg.sequence) &&
-                      seg.sequence !== currentPackageTheme?.sequence
-                        ? 'button'
-                        : 'div'
-                    "
-                    :type="
-                      canEditPackageSet(seg.sequence) &&
-                      seg.sequence !== currentPackageTheme?.sequence
-                        ? 'button'
-                        : undefined
-                    "
-                    class="bk-locked-schedule-row"
-                    :class="[
-                      seg.sequence === currentPackageTheme?.sequence
-                        ? 'bk-locked-schedule-row--current'
-                        : seg.sequence < (currentPackageTheme?.sequence || 0)
-                          ? 'bk-locked-schedule-row--done'
-                          : 'bk-locked-schedule-row--upcoming',
-                      canEditPackageSet(seg.sequence) &&
-                      seg.sequence !== currentPackageTheme?.sequence
-                        ? 'bk-locked-schedule-row--editable'
-                        : '',
-                    ]"
-                    @click="
-                      canEditPackageSet(seg.sequence) &&
-                      seg.sequence !== currentPackageTheme?.sequence
-                        ? editPackageSession(seg.sequence)
-                        : undefined
-                    "
-                  >
+                  <div class="bk-locked-schedule-row bk-locked-schedule-row--done">
                     <p class="bk-locked-schedule-name">
                       {{ seg.sequence }}.
                       {{
@@ -5851,39 +5905,12 @@ watch(
                       }}
                     </p>
                     <div class="flex shrink-0 items-center gap-2">
-                      <span
-                        v-if="seg.sequence === currentPackageTheme?.sequence"
-                        class="bk-locked-schedule-status bk-locked-schedule-status--now"
-                      >
-                        {{ t("packageSetNow") }}
-                      </span>
-                      <span
-                        v-else-if="canEditPackageSet(seg.sequence)"
-                        class="bk-locked-schedule-status bk-locked-schedule-status--done"
-                      >
-                        {{ t("editDetails") }}
-                      </span>
-                      <span
-                        v-else-if="
-                          seg.sequence < (currentPackageTheme?.sequence || 0)
-                        "
-                        class="bk-locked-schedule-status bk-locked-schedule-status--done"
-                      >
-                        {{ t("packageSetDone") }}
-                      </span>
-                      <Pencil
-                        v-if="
-                          canEditPackageSet(seg.sequence) &&
-                          seg.sequence !== currentPackageTheme?.sequence
-                        "
-                        class="h-3.5 w-3.5 text-neutral-400"
-                      />
                       <p class="bk-locked-schedule-time">
                         {{ formatTimeForDisplay(seg.startTime) }} -
                         {{ formatTimeForDisplay(seg.endTime) }}
                       </p>
                     </div>
-                  </component>
+                  </div>
                 </template>
               </div>
             </div>
@@ -5911,23 +5938,38 @@ watch(
                     {{ t("paxAndAddonsDescription") }}
                   </p>
                   <p
-                    v-if="selectedTheme?.base_pax"
+                    v-if="
+                      isPackageMode
+                        ? activePackage?.basePax
+                        : selectedTheme?.base_pax
+                    "
                     class="mt-1 text-xs font-medium text-neutral-400"
                   >
                     {{
                       t("paxIncludedUpTo").replace(
                         "{n}",
-                        String(selectedTheme.base_pax),
+                        String(
+                          isPackageMode
+                            ? activePackage!.basePax
+                            : selectedTheme!.base_pax,
+                        ),
                       )
                     }}
                     <template
                       v-if="
-                        selectedTheme.extra_pax_price > 0 &&
-                        !selectedTheme.strict_max_people
+                        isPackageMode
+                          ? (activePackage?.extraPaxPrice || 0) > 0 &&
+                            !activePackage?.strictMaxPeople
+                          : selectedTheme!.extra_pax_price > 0 &&
+                            !selectedTheme!.strict_max_people
                       "
                     >
                       · +RM{{
-                        formatPriceWhole(selectedTheme.extra_pax_price)
+                        formatPriceWhole(
+                          isPackageMode
+                            ? activePackage!.extraPaxPrice || 0
+                            : selectedTheme!.extra_pax_price,
+                        )
                       }}/{{ t("extraPaxLabel").toLowerCase() }}
                     </template>
                   </p>
@@ -5959,9 +6001,18 @@ watch(
                 class="bk-pax-card-foot"
               >
                 <span class="text-neutral-500">
-                  {{ paxCount - (selectedTheme!.base_pax || 0) }}
+                  {{
+                    paxCount -
+                    (isPackageMode
+                      ? activePackage?.basePax || 0
+                      : selectedTheme?.base_pax || 0)
+                  }}
                   {{ t("extraPaxLabel") }} · RM{{
-                    formatPriceWhole(selectedTheme.extra_pax_price)
+                    formatPriceWhole(
+                      isPackageMode
+                        ? activePackage?.extraPaxPrice || 0
+                        : selectedTheme?.extra_pax_price || 0,
+                    )
                   }}/pax
                 </span>
                 <span class="font-semibold tabular-nums text-neutral-900">
@@ -6166,37 +6217,6 @@ watch(
               </ul>
             </section>
 
-            <label
-              v-if="isPackageMode && !isLastPackageTheme"
-              class="bk-terms-agree"
-            >
-              <input
-                v-model="applySameDetailsToRemainingSets"
-                type="checkbox"
-                class="peer sr-only"
-              />
-              <span
-                class="mt-0.5 flex h-5 w-5 shrink-0 items-center justify-center rounded-md border transition-colors peer-focus-visible:ring-2 peer-focus-visible:ring-gray-900 peer-focus-visible:ring-offset-2"
-                :class="
-                  applySameDetailsToRemainingSets
-                    ? 'border-gray-900 bg-gray-900'
-                    : 'border-gray-300 bg-white'
-                "
-              >
-                <Check
-                  v-if="applySameDetailsToRemainingSets"
-                  class="h-3.5 w-3.5 text-white"
-                />
-              </span>
-              <span class="min-w-0">
-                <span class="text-sm font-medium text-gray-900">
-                  {{ t("packageApplySameDetails") }}
-                </span>
-                <span class="mt-0.5 block text-sm text-gray-500">
-                  {{ t("packageApplySameDetailsHint") }}
-                </span>
-              </span>
-            </label>
           </div>
 
           <!-- Step 4: Conditional - Cart Review (Cart Mode) or Customer Information (Single Mode) -->
@@ -6477,6 +6497,37 @@ watch(
                 {{ t("bookingDetails") }}
               </p>
               <button
+                type="button"
+                class="flex w-full items-center justify-between gap-3 rounded-xl border border-[#E5E0D5] bg-white px-3 py-2.5 text-left transition-colors hover:border-neutral-900"
+                @click="editPackageDetailsFromSummary"
+              >
+                <span class="min-w-0">
+                  <span class="block text-sm font-semibold text-neutral-900">
+                    {{ t("packagePaxTitle") }}
+                  </span>
+                  <span class="mt-0.5 block text-xs text-neutral-500">
+                    {{ packageSummarySessions[0]?.pax || 0 }} {{ t("pax") }}
+                    <template
+                      v-if="
+                        sessionAddonLines(packageSummarySessions[0]!).length > 0
+                      "
+                    >
+                      ·
+                      {{
+                        sessionAddonLines(packageSummarySessions[0]!).length
+                      }}
+                      {{ t("addOns") }}
+                    </template>
+                  </span>
+                </span>
+                <span
+                  class="flex shrink-0 items-center gap-1 text-xs font-medium text-neutral-500"
+                >
+                  {{ t("editDetails") }}
+                  <Pencil class="h-3.5 w-3.5" />
+                </span>
+              </button>
+              <button
                 v-for="session in packageSummarySessions"
                 :key="`cust-pkg-${session.sequence}`"
                 type="button"
@@ -6488,13 +6539,12 @@ watch(
                     {{ session.sequence }}. {{ session.theme.name }}
                   </span>
                   <span class="mt-0.5 block text-xs text-neutral-500">
-                    {{ session.pax }} {{ t("pax") }}
-                    <template
-                      v-if="sessionAddonLines(session).length > 0"
-                    >
-                      · {{ sessionAddonLines(session).length }}
-                      {{ t("addOns") }}
-                    </template>
+                    {{ formatDate(session.date) }}
+                    ·
+                    {{
+                      formatTimeForDisplay(session.slot?.start) ||
+                      session.slot?.start
+                    }}
                   </span>
                 </span>
                 <span
@@ -8261,35 +8311,7 @@ watch(
                 {{ t("processing") || "Sila tunggu..." }}
               </span>
               <span
-                v-else-if="
-                  isPackageMode &&
-                  currentStep === 3 &&
-                  !isLastPackageTheme &&
-                  applySameDetailsToRemainingSets
-                "
-              >
-                {{ t("packageApplySameAndContinue") }}
-              </span>
-              <span
-                v-else-if="
-                  isPackageMode &&
-                  currentStep === 3 &&
-                  !isLastPackageTheme
-                "
-              >
-                {{
-                  t("packageContinueToSet").replace(
-                    "{n}",
-                    String(currentSequenceIndex + 2),
-                  )
-                }}
-              </span>
-              <span
-                v-else-if="
-                  isCartModeEnabled &&
-                  currentStep === 3 &&
-                  (!isPackageMode || isLastPackageTheme)
-                "
+                v-else-if="isCartModeEnabled && currentStep === 3"
                 >{{ t("addToCart") || "Add to Cart" }}</span
               >
               <span v-else-if="isCartModeEnabled && currentStep === 7">
@@ -8307,7 +8329,6 @@ watch(
                 v-if="
                   isCartModeEnabled &&
                   currentStep === 3 &&
-                  (!isPackageMode || isLastPackageTheme) &&
                   !isProcessingPayment
                 "
                 class="w-3.5 h-3.5 sm:w-4 sm:h-4"

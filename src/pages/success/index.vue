@@ -106,7 +106,35 @@ const packagePayment = computed(() => {
     });
   }
 
+  // Package extras bind once (usually on the primary / base-price session)
+  if (baseSession.extra_pax_fee && baseSession.extra_pax_fee > 0) {
+    const extra = Math.max(
+      0,
+      (baseSession.pax_count || 0) - (baseSession.theme?.base_pax || 1),
+    );
+    lineItems.push({
+      label: t("extraPaxCount").replace("{n}", String(extra)),
+      amount: baseSession.extra_pax_fee,
+    });
+  }
+  for (const addon of baseSession.addons || []) {
+    lineItems.push({
+      label: `${addon.addon.name} × ${addon.quantity}`,
+      amount: addon.price_at_booking,
+    });
+  }
   for (const session of sessions) {
+    if (session === baseSession) continue;
+    if (
+      session.special_pricing_applied &&
+      session.special_pricing_applied !== 0
+    ) {
+      lineItems.push({
+        label: `${session.theme?.name || t("booking")}: ${session.special_pricing_label || t("specialPrice")}`,
+        amount: session.special_pricing_applied,
+      });
+    }
+    // Legacy groups may still have per-set extras; surface them if present
     if (session.extra_pax_fee && session.extra_pax_fee > 0) {
       const extra = Math.max(
         0,
@@ -115,15 +143,6 @@ const packagePayment = computed(() => {
       lineItems.push({
         label: `${session.theme?.name || t("booking")}: ${t("extraPaxCount").replace("{n}", String(extra))}`,
         amount: session.extra_pax_fee,
-      });
-    }
-    if (
-      session.special_pricing_applied &&
-      session.special_pricing_applied !== 0
-    ) {
-      lineItems.push({
-        label: `${session.theme?.name || t("booking")}: ${session.special_pricing_label || t("specialPrice")}`,
-        amount: session.special_pricing_applied,
       });
     }
     for (const addon of session.addons || []) {

@@ -67,6 +67,7 @@ export type TranslationKey =
   | "packageChainBreak"
   | "packageSetOf"
   | "packageSetPaxHint"
+  | "packagePaxTitle"
   | "packageContinueToSet"
   | "packageSetNow"
   | "packageSetDone"

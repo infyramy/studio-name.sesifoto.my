@@ -70,6 +70,10 @@ export interface BookingPackage {
   images: string[];
   basePrice: number;
   depositAmount: number | null;
+  basePax: number;
+  strictMaxPeople: boolean;
+  maxTotalPeople: number | null;
+  extraPaxPrice: number | null;
   timingMode: "separated" | "continuous";
   allowThemeReorder: boolean;
   sortOrder: number;

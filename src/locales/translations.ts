@@ -74,7 +74,8 @@ export const translationsBM: Translations = {
   packageChainBreak: "{n} min rehat antara set",
   packageSetOf: "Set {n} daripada {m}",
   packageSetPaxHint:
-    "Pax & tambahan untuk set ini sahaja. Ketik set lain untuk sunting.",
+    "Pax & tambahan untuk seluruh pakej (sekali sahaja), bukan setiap set.",
+  packagePaxTitle: "Pax & tambahan pakej",
   packageContinueToSet: "Teruskan ke Set {n}",
   packageSetNow: "Sekarang",
   packageSetDone: "Selesai",
@@ -596,7 +597,8 @@ export const translationsEN: Translations = {
   packageChainBreak: "{n} min transition between sets",
   packageSetOf: "Set {n} of {m}",
   packageSetPaxHint:
-    "Pax & add-ons for this set only. Tap another set to edit.",
+    "Pax & add-ons apply once for the whole package, not per set.",
+  packagePaxTitle: "Package pax & add-ons",
   packageContinueToSet: "Continue to Set {n}",
   packageSetNow: "Now",
   packageSetDone: "Done",
