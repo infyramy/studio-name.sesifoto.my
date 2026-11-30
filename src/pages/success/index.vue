@@ -50,6 +50,22 @@ const toggleAccordion = (index: number) => {
 
 const booking = computed(() => bookings.value[0] || null);
 const isMultipleBookings = computed(() => bookings.value.length > 1);
+const packageBooking = computed(() => {
+  const firstId = bookings.value[0]?.package_id;
+  if (!firstId) return null;
+  if (!bookings.value.every((b) => b.package_id === firstId)) return null;
+  const ordered = [...bookings.value].sort(
+    (a, b) => (a.package_sequence || 0) - (b.package_sequence || 0),
+  );
+  return {
+    id: firstId,
+    name: ordered[0]?.package_name || t("packages"),
+    sessions: ordered,
+  };
+});
+const displayBookings = computed(
+  () => packageBooking.value?.sessions || bookings.value,
+);
 const bookingQrUrl = ref("");
 
 watch(
@@ -204,7 +220,7 @@ const getFormattedTime = (b: Booking) => {
     const hour12 = h % 12 || 12;
     return `${hour12}:${minutes || "00"} ${ampm}`;
   };
-  return `${formatTime(b.start_time)} – ${formatTime(b.end_time)}`;
+  return `${formatTime(b.start_time)} - ${formatTime(b.end_time)}`;
 };
 
 const getPaymentStatusLabel = (b: Booking | null) => {
@@ -307,10 +323,16 @@ const getWhatsAppUrl = computed(() => {
               {{ t("thankYouMessage") }}
             </p>
             <p
+              v-if="packageBooking"
+              class="text-sm font-medium text-gray-900"
+            >
+              {{ packageBooking.name }}
+            </p>
+            <p
               v-if="isMultipleBookings"
               class="text-sm text-gray-500"
             >
-              {{ bookings.length }} {{ t("sessionsBooked") }}
+              {{ displayBookings.length }} {{ t("sessionsBooked") }}
             </p>
           </div>
         </header>
@@ -351,7 +373,7 @@ const getWhatsAppUrl = computed(() => {
 
         <div class="space-y-4">
           <article
-            v-for="(b, bIndex) in bookings"
+            v-for="(b, bIndex) in displayBookings"
             :key="b.id"
             :class="
               isMultipleBookings
@@ -369,7 +391,16 @@ const getWhatsAppUrl = computed(() => {
               <div class="min-w-0 space-y-0.5">
                 <div class="flex flex-wrap items-center gap-1.5">
                   <span class="text-xs font-medium capitalize text-gray-500">
-                    {{ t("booking") }} {{ bIndex + 1 }}
+                    {{
+                      packageBooking
+                        ? t("packageSetOf")
+                            .replace(
+                              "{n}",
+                              String(b.package_sequence || bIndex + 1),
+                            )
+                            .replace("{m}", String(displayBookings.length))
+                        : `${t("booking")} ${bIndex + 1}`
+                    }}
                   </span>
                   <span class="font-mono text-xs text-gray-400">{{
                     b.booking_number

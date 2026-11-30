@@ -30,6 +30,8 @@ import {
   Pencil,
   Mail,
   Phone,
+  Layers,
+  Sparkles,
 } from "lucide-vue-next";
 import type {
   Theme,
@@ -138,9 +140,9 @@ const {
   packageThemes,
   currentPackageTheme,
   isLastPackageTheme,
-  packageProgressLabel,
   startPackage,
   clearPackage,
+  hydratePackage,
   moveOrderedTheme,
   setOrderedThemeIds,
   confirmThemeOrder,
@@ -169,6 +171,14 @@ const packageAutoReorderNotice = ref(false);
 
 /** When set, finishing/cancelling a package theme edit returns here (e.g. summary step 6). */
 const packageEditReturnStep = ref<number | null>(null);
+
+/** Step 3: copy current pax/addons onto remaining package themes */
+const applySameDetailsToRemainingSets = ref(false);
+/** Separated packages: remember details to prefill later themes' step 3 */
+const packageDetailsTemplate = ref<{
+  pax: number;
+  addons: Record<string, number>;
+} | null>(null);
 
 const allowSingleThemeBooking = computed(
   () => studioStore.websiteSettings?.allowSingleThemeBooking !== false,
@@ -233,6 +243,7 @@ onMounted(async () => {
       const state = JSON.parse(savedState);
       const hasMeaningfulProgress =
         state.selectedTheme ||
+        state.packageState?.packageId ||
         state.currentStep > 1 ||
         (state.cartItems && state.cartItems.length > 0);
 
@@ -309,9 +320,13 @@ async function attemptStateRecovery() {
       return;
     }
 
-    // Don't show recovery if still at step 1 without theme selection
+    // Don't show recovery if still at step 1 without theme/package selection
     // (user just browsing, nothing meaningful to recover)
-    if (state.currentStep === 1 && !state.selectedTheme) {
+    if (
+      state.currentStep === 1 &&
+      !state.selectedTheme &&
+      !state.packageState?.packageId
+    ) {
       return; // Don't show dialog, but keep state in case they select theme
     }
 
@@ -356,14 +371,61 @@ async function dismissRecoveryDialog() {
   clearBookingState();
 }
 
+async function restorePackageFromState(state: any): Promise<boolean> {
+  const pkgState = state.packageState;
+  if (!pkgState?.packageId) {
+    clearPackage();
+    return false;
+  }
+
+  const pkg = studioStore.packages.find((p) => p.id === pkgState.packageId);
+  if (!pkg) {
+    clearPackage();
+    return false;
+  }
+
+  hydratePackage({
+    pkg,
+    bookingGroupId: pkgState.bookingGroupId || crypto.randomUUID(),
+    currentSequenceIndex: pkgState.currentSequenceIndex ?? 0,
+    completedSessions: pkgState.completedSessions || [],
+    orderedThemeIds: pkgState.orderedThemeIds || [],
+    orderConfirmed: pkgState.orderConfirmed ?? true,
+    selectedChain: pkgState.selectedChain || null,
+  });
+
+  const currentMeta = packageThemes.value[currentSequenceIndex.value];
+  const themeFromPackage = currentMeta
+    ? resolveTheme(studioStore.themes, currentMeta.themeId)
+    : null;
+  if (themeFromPackage) {
+    selectedTheme.value = themeFromPackage;
+    await studioStore.loadAddonsForTheme(themeFromPackage.id);
+  } else if (state.selectedTheme) {
+    selectedTheme.value = state.selectedTheme;
+  }
+
+  return true;
+}
+
+function packageChainHoldIds(state: any): string[] {
+  const chain = state.packageState?.selectedChain?.chain || [];
+  return chain
+    .map((seg: any) => seg.hold?.holdId)
+    .filter((id: string | undefined): id is string => !!id);
+}
+
 async function restoreBookingState(state: any) {
   isRecovering.value = true;
 
   try {
-    // Restore basic selections
-    if (state.selectedTheme) {
+    const restoredPackage = await restorePackageFromState(state);
+
+    // Restore basic selections (theme may already be set from package hydrate)
+    if (!restoredPackage && state.selectedTheme) {
       selectedTheme.value = state.selectedTheme;
-      // Fetch dates for the restored theme
+    }
+    if (selectedTheme.value) {
       fetchAvailableDates();
     }
     if (state.selectedDate) selectedDate.value = state.selectedDate;
@@ -381,11 +443,63 @@ async function restoreBookingState(state: any) {
       }, 500);
     }
 
+    // Continuous package chain holds
+    const chainHoldIds = restoredPackage ? packageChainHoldIds(state) : [];
+    if (restoredPackage && chainHoldIds.length > 0) {
+      const activeHolds = await getActiveHolds();
+      const allChainHoldsValid = chainHoldIds.every((id) =>
+        activeHolds.some((h) => h.holdId === id),
+      );
+
+      if (allChainHoldsValid) {
+        if (state.confirmedSlot) confirmedSlot.value = state.confirmedSlot;
+        if (state.selectedSlot) selectedSlot.value = state.selectedSlot;
+        if (state.selectedSlots) selectedSlots.value = state.selectedSlots;
+
+        const latestHold = [...(state.packageState?.selectedChain?.chain || [])]
+          .map((seg: any) => seg.hold)
+          .filter(Boolean)
+          .sort(
+            (a: any, b: any) =>
+              new Date(a.expiresAt).getTime() - new Date(b.expiresAt).getTime(),
+          )
+          .pop();
+        if (latestHold?.expiresAt) {
+          holdExpiresAt.value = new Date(latestHold.expiresAt);
+          if (!isCartModeEnabled.value) startHoldCountdown();
+        }
+
+        currentStep.value = state.currentStep || 3;
+        showRecoveryDialog.value = false;
+        return;
+      }
+
+      // Chain holds expired: keep package + date, return to time pick
+      setSelectedChain(null);
+      confirmedSlot.value = null;
+      selectedSlot.value = state.selectedSlot || null;
+      currentStep.value = 2;
+      if (state.selectedDate) {
+        await selectDate(state.selectedDate);
+      }
+      showModal({
+        title: t("reservationExpired"),
+        message: t("reservationExpiredMessage"),
+        type: "warning",
+        confirmText: t("ok"),
+      });
+      showRecoveryDialog.value = false;
+      return;
+    }
+
     // Determine holds for restoration
     const hasMultipleHolds =
       state.mode === "single" && state.confirmedSlots?.length > 0;
+    // Skip single-hold path when continuous package chain holds already handled above
     const hasSingleHold =
-      state.mode === "single" && state.confirmedSlot?.hold?.holdId;
+      state.mode === "single" &&
+      state.confirmedSlot?.hold?.holdId &&
+      chainHoldIds.length === 0;
 
     // Validate and restore holds
     if (hasMultipleHolds) {
@@ -574,6 +688,40 @@ async function restoreBookingState(state: any) {
     } else {
       // No holds, just restore step
       currentStep.value = state.currentStep || 1;
+      if (state.selectedSlot) selectedSlot.value = state.selectedSlot;
+      if (state.selectedSlots) selectedSlots.value = state.selectedSlots;
+      if (state.confirmedSlot) confirmedSlot.value = state.confirmedSlot;
+    }
+
+    // Continuous package: reload chain timing grid when back on date/time
+    if (
+      restoredPackage &&
+      isContinuousPackage.value &&
+      activePackage.value &&
+      orderConfirmed.value &&
+      selectedDate.value &&
+      currentStep.value === 2
+    ) {
+      loadingSlots.value = true;
+      try {
+        const chainResult = await api.getPackageChainSlots(
+          activePackage.value.id,
+          selectedDate.value,
+          packageThemes.value.map((t) => t.themeId),
+          getSessionId(),
+        );
+        continuousChainStarts.value = chainResult.starts.filter(
+          (row) => row.available !== false,
+        );
+        timeSlots.value = processTimeSlots(
+          mapPackageChainStartsToSlots(chainResult.starts),
+          selectedDate.value,
+        );
+      } catch (err) {
+        console.error("Failed to load package chain slots on restore:", err);
+      } finally {
+        loadingSlots.value = false;
+      }
     }
 
     showRecoveryDialog.value = false;
@@ -788,12 +936,41 @@ function packageCover(pkg: BookingPackage) {
   );
 }
 
+/** Package card media: own cover, else up to 2 theme covers for split thumb. */
+function packageMediaCovers(pkg: BookingPackage): string[] {
+  if (pkg.images?.[0]) return [pkg.images[0]];
+  const covers = [...pkg.themes]
+    .sort((a, b) => a.sequence - b.sequence)
+    .map((theme) => theme.images?.[0])
+    .filter((url): url is string => !!url);
+  return [...new Set(covers)].slice(0, 2);
+}
+
+function packageHasGallery(pkg: BookingPackage) {
+  const images =
+    pkg.images?.length > 0
+      ? pkg.images
+      : pkg.themes.flatMap((theme) => theme.images || []).filter(Boolean);
+  return images.length > 0;
+}
+
 function packageIncludesLabel(pkg: BookingPackage) {
   return [...pkg.themes]
     .sort((a, b) => a.sequence - b.sequence)
     .map((theme) => theme.name)
     .join(" → ");
 }
+
+function packageTotalDuration(pkg: BookingPackage) {
+  return [...pkg.themes].reduce(
+    (sum, theme) => sum + (theme.durationMinutes || 0),
+    0,
+  );
+}
+
+const studioLogoUrl = computed(
+  () => studioStore.studio?.logo_url?.trim() || "",
+);
 
 const openPackageGallery = (pkg: BookingPackage) => {
   const images =
@@ -930,6 +1107,19 @@ const formErrors = ref({
   phone: "",
   email: "",
 });
+const formTouched = ref({
+  name: false,
+  phone: false,
+  email: false,
+});
+const formAttempted = ref(false);
+
+function showFieldError(field: "name" | "phone" | "email") {
+  return !!(
+    formErrors.value[field] &&
+    (formTouched.value[field] || formAttempted.value)
+  );
+}
 
 // Validation functions
 const validateName = () => {
@@ -941,6 +1131,21 @@ const validateName = () => {
   return true;
 };
 
+const onNameBlur = () => {
+  formTouched.value.name = true;
+  validateName();
+};
+
+const onPhoneBlur = () => {
+  formTouched.value.phone = true;
+  validatePhone();
+};
+
+const onEmailBlur = () => {
+  formTouched.value.email = true;
+  validateEmail();
+};
+
 // Country codes for phone input
 const countryCodes = [
   { code: "+60", label: "MY", flag: "🇲🇾" },
@@ -948,6 +1153,14 @@ const countryCodes = [
 ];
 const selectedCountryCode = ref("+60");
 const localPhone = ref("");
+
+function onLocalPhoneInput() {
+  const cleaned = localPhone.value.replace(/[\s-]/g, "");
+  if (cleaned.startsWith("0")) {
+    localPhone.value = cleaned.replace(/^0+/, "");
+  }
+  formErrors.value.phone = "";
+}
 
 // Sync localPhone/countryCode TO customerInfo.phone
 watch([selectedCountryCode, localPhone], () => {
@@ -1000,13 +1213,13 @@ watch(
 
     if (newVal.startsWith("+60")) {
       selectedCountryCode.value = "+60";
-      localPhone.value = newVal.slice(3);
+      localPhone.value = newVal.slice(3).replace(/^0+/, "");
     } else if (newVal.startsWith("+65")) {
       selectedCountryCode.value = "+65";
-      localPhone.value = newVal.slice(3);
+      localPhone.value = newVal.slice(3).replace(/^0+/, "");
     } else {
       // Default to input value if no matching prefix (fallback) or assume local MY
-      localPhone.value = newVal;
+      localPhone.value = newVal.replace(/^0+/, "");
     }
   },
   { immediate: true },
@@ -1060,6 +1273,7 @@ const validateEmail = () => {
 };
 
 const validateCustomerForm = () => {
+  formAttempted.value = true;
   const nameValid = validateName();
   const phoneValid = validatePhone();
   const emailValid = validateEmail();
@@ -1291,6 +1505,9 @@ const loadingSlots = ref(false);
 // Helpers
 const selectTheme = (theme: Theme) => {
   clearPackage();
+  applySameDetailsToRemainingSets.value = false;
+  packageDetailsTemplate.value = null;
+  showSessionOrderDrawer.value = false;
   selectedTheme.value = theme;
   paxCount.value = theme.base_pax; // Reset/Set to base pax
   selectedDate.value = null; // Reset date
@@ -1299,8 +1516,29 @@ const selectTheme = (theme: Theme) => {
   // Don't auto-navigate - user must click next button
 };
 
+const showSessionOrderDrawer = ref(false);
+
+function openSessionOrderDrawer() {
+  if (!activePackage.value) return;
+  showSessionOrderDrawer.value = true;
+}
+
+function closeSessionOrderDrawer() {
+  showSessionOrderDrawer.value = false;
+}
+
+function confirmSessionOrderDrawer() {
+  if (canReorderThemes.value) {
+    confirmThemeOrder();
+    syncPackageThemeFromOrder();
+  }
+  closeSessionOrderDrawer();
+}
+
 const selectPackage = (pkg: BookingPackage) => {
   startPackage(pkg);
+  applySameDetailsToRemainingSets.value = false;
+  packageDetailsTemplate.value = null;
   continuousChainStarts.value = [];
   packageAutoReorderNotice.value = false;
   setSelectedChain(null);
@@ -1319,6 +1557,13 @@ const selectPackage = (pkg: BookingPackage) => {
   selectedSlot.value = null;
   selectedSlots.value = [];
   selectedAddons.value = {};
+
+  // Session order as drawer when Back-to-back + auto-adjust is on
+  if (pkg.timingMode === "continuous" && pkg.allowThemeReorder) {
+    showSessionOrderDrawer.value = true;
+  } else {
+    showSessionOrderDrawer.value = false;
+  }
 };
 
 function syncPackageThemeFromOrder() {
@@ -1365,73 +1610,130 @@ function buildCurrentPackageDraft(): PackageSessionDraft | null {
   };
 }
 
-async function beginNextPackageTheme() {
-  const nextMeta = packageThemes.value[currentSequenceIndex.value];
-  if (!nextMeta) return false;
-  const theme = resolveTheme(studioStore.themes, nextMeta.themeId);
-  if (!theme) return false;
-
-  selectedTheme.value = theme;
-  paxCount.value = theme.base_pax;
-  selectedAddons.value = {};
-  selectedSlots.value = [];
-  await studioStore.loadAddonsForTheme(theme.id);
-
-  if (isContinuousPackage.value && selectedChain.value) {
-    const seg = selectedChain.value.chain.find(
-      (s) => s.sequence === nextMeta.sequence,
-    );
-    const existing = completedSessions.value.find(
-      (s) => s.sequence === nextMeta.sequence,
-    );
-    if (seg) {
-      selectedDate.value = existing?.date || selectedDate.value;
-      const slot = {
-        id: `chain-${seg.themeId}-${seg.startTime}`,
-        start: seg.startTime,
-        end: seg.endTime,
-        available: true,
-        price: 0,
-        hold: existing?.hold,
-      };
-      selectedSlot.value = slot;
-      confirmedSlot.value = slot;
-    }
-    currentStep.value = 3;
-    return true;
-  }
-
-  selectedDate.value = null;
-  selectedSlot.value = null;
-  confirmedSlot.value = null;
-  confirmedSlots.value = [];
-  timeSlots.value = [];
-  holdExpiresAt.value = null;
-  stopHoldCountdown();
-  currentStep.value = 2;
-  return true;
+function maxPaxForTheme(theme: Theme): number {
+  if (theme.strict_max_people) return theme.base_pax || 1;
+  return theme.max_total_people || theme.base_pax || 1;
 }
 
-async function editPackageSession(sequence: number) {
-  if (!isPackageMode.value || !activePackage.value) return;
+function clampPackagePax(theme: Theme, pax: number): number {
+  return Math.min(Math.max(1, pax), maxPaxForTheme(theme));
+}
 
+function filterAddonsForLoadedTheme(
+  source: Record<string, number>,
+): Record<string, number> {
+  const available = new Set(studioStore.addons.map((a) => a.id));
+  const filtered: Record<string, number> = {};
+  for (const [id, qty] of Object.entries(source)) {
+    if (qty > 0 && available.has(id)) {
+      const addon = studioStore.addons.find((a) => a.id === id);
+      if (!addon) continue;
+      const maxQty =
+        addon.addon_type === "single"
+          ? 1
+          : addon.max_quantity && addon.max_quantity > 0
+            ? addon.max_quantity
+            : qty;
+      filtered[id] = Math.min(qty, maxQty);
+    }
+  }
+  return filtered;
+}
+
+function extrasTotalForTheme(
+  theme: Theme,
+  pax: number,
+  addons: Record<string, number>,
+): number {
+  const extra = Math.max(0, pax - (theme.base_pax || 0));
+  let addonsCost = 0;
+  for (const [id, qty] of Object.entries(addons)) {
+    const addon = studioStore.addons.find((a) => a.id === id);
+    if (addon && qty > 0) addonsCost += addon.price * qty;
+  }
+  return extra * (theme.extra_pax_price || 0) + addonsCost;
+}
+
+/** Copy current pax/addons onto remaining continuous package sessions. */
+async function applyCurrentDetailsToRemainingPackageThemes(source: {
+  pax: number;
+  addons: Record<string, number>;
+}) {
+  const currentSeq = currentPackageTheme.value?.sequence ?? 0;
+  const remaining = packageThemes.value.filter((t) => t.sequence > currentSeq);
+
+  for (const meta of remaining) {
+    const theme = resolveTheme(studioStore.themes, meta.themeId);
+    if (!theme) continue;
+
+    await studioStore.loadAddonsForTheme(theme.id);
+    const pax = clampPackagePax(theme, source.pax);
+    const addons = filterAddonsForLoadedTheme(source.addons);
+    const existing = completedSessions.value.find(
+      (s) => s.sequence === meta.sequence,
+    );
+    if (!existing) continue;
+
+    stashCurrentSession({
+      ...existing,
+      theme,
+      pax,
+      addons,
+      extrasTotal: extrasTotalForTheme(theme, pax, addons),
+    });
+  }
+
+  currentSequenceIndex.value = Math.max(0, packageThemes.value.length - 1);
+  const lastMeta = packageThemes.value[currentSequenceIndex.value];
+  if (lastMeta) {
+    await loadPackageThemeOntoForm(lastMeta.sequence);
+  }
+}
+
+function canEditPackageSet(sequence: number): boolean {
+  if (!isPackageMode.value) return false;
+  return completedSessions.value.some((s) => s.sequence === sequence);
+}
+
+async function loadPackageThemeOntoForm(sequence: number) {
   const session = completedSessions.value.find((s) => s.sequence === sequence);
-  if (!session) return;
+  if (!session) return false;
 
   const themeIndex = packageThemes.value.findIndex(
     (t) => t.sequence === sequence,
   );
-  if (themeIndex < 0) return;
+  if (themeIndex < 0) return false;
 
-  packageEditReturnStep.value = currentStep.value;
   currentSequenceIndex.value = themeIndex;
-
   selectedTheme.value = session.theme;
   paxCount.value = session.pax;
   selectedAddons.value = { ...session.addons };
   selectedSlots.value = [];
   confirmedSlots.value = [];
+  applySameDetailsToRemainingSets.value = false;
   await studioStore.loadAddonsForTheme(session.theme.id);
+
+  if (isContinuousPackage.value && selectedChain.value) {
+    const seg = selectedChain.value.chain.find((s) => s.sequence === sequence);
+    const slot = {
+      id: session.slot?.id || `chain-${session.theme.id}-${seg?.startTime}`,
+      start: seg?.startTime || session.slot?.start,
+      end: seg?.endTime || session.slot?.end,
+      available: true,
+      price: 0,
+      hold: session.hold,
+    };
+    selectedDate.value = session.date;
+    selectedSlot.value = slot;
+    confirmedSlot.value = slot;
+    if (session.hold?.expiresAt) {
+      holdExpiresAt.value = new Date(session.hold.expiresAt);
+      startHoldCountdown();
+    }
+    currentStep.value = 3;
+    window.scrollTo({ top: 0, behavior: "smooth" });
+    return true;
+  }
 
   await selectDate(session.date);
 
@@ -1454,6 +1756,105 @@ async function editPackageSession(sequence: number) {
   }
 
   currentStep.value = 2;
+  return true;
+}
+
+async function finishPackageAfterAllThemeDetails() {
+  applySameDetailsToRemainingSets.value = false;
+  packageDetailsTemplate.value = null;
+  const sessions = allSessionsIncludingCurrent(null);
+
+  if (isCartModeEnabled.value) {
+    const confirmed = await showAddToCartConfirmationDialog();
+    if (!confirmed) return;
+    pushPackageSessionsToCart(sessions);
+    clearPackage();
+    selectedTheme.value = null;
+    selectedDate.value = null;
+    selectedSlot.value = null;
+    selectedSlots.value = [];
+    selectedAddons.value = {};
+    confirmedSlot.value = null;
+    confirmedSlots.value = [];
+    currentStep.value = 4;
+    return;
+  }
+
+  currentStep.value = 4;
+}
+
+async function beginNextPackageTheme() {
+  const nextMeta = packageThemes.value[currentSequenceIndex.value];
+  if (!nextMeta) return false;
+  const theme = resolveTheme(studioStore.themes, nextMeta.themeId);
+  if (!theme) return false;
+
+  selectedTheme.value = theme;
+  selectedSlots.value = [];
+  await studioStore.loadAddonsForTheme(theme.id);
+
+  if (packageDetailsTemplate.value) {
+    paxCount.value = clampPackagePax(theme, packageDetailsTemplate.value.pax);
+    selectedAddons.value = filterAddonsForLoadedTheme(
+      packageDetailsTemplate.value.addons,
+    );
+  } else {
+    paxCount.value = theme.base_pax;
+    selectedAddons.value = {};
+  }
+
+  if (isContinuousPackage.value && selectedChain.value) {
+    const seg = selectedChain.value.chain.find(
+      (s) => s.sequence === nextMeta.sequence,
+    );
+    const existing = completedSessions.value.find(
+      (s) => s.sequence === nextMeta.sequence,
+    );
+    if (seg) {
+      selectedDate.value = existing?.date || selectedDate.value;
+      const slot = {
+        id: `chain-${seg.themeId}-${seg.startTime}`,
+        start: seg.startTime,
+        end: seg.endTime,
+        available: true,
+        price: 0,
+        hold: existing?.hold,
+      };
+      selectedSlot.value = slot;
+      confirmedSlot.value = slot;
+    }
+    currentStep.value = 3;
+    window.scrollTo({ top: 0, behavior: "smooth" });
+    return true;
+  }
+
+  selectedDate.value = null;
+  selectedSlot.value = null;
+  confirmedSlot.value = null;
+  confirmedSlots.value = [];
+  timeSlots.value = [];
+  holdExpiresAt.value = null;
+  stopHoldCountdown();
+  currentStep.value = 2;
+  return true;
+}
+
+async function editPackageSession(sequence: number) {
+  if (!isPackageMode.value || !activePackage.value) return;
+  if (!canEditPackageSet(sequence)) return;
+  if (sequence === currentPackageTheme.value?.sequence && currentStep.value === 3) {
+    return;
+  }
+
+  // Save in-progress details before jumping to another set
+  if (currentStep.value === 3) {
+    const draft = buildCurrentPackageDraft();
+    if (draft) stashCurrentSession(draft);
+  } else {
+    packageEditReturnStep.value = currentStep.value;
+  }
+
+  await loadPackageThemeOntoForm(sequence);
 }
 
 function returnFromPackageSessionEdit() {
@@ -1537,7 +1938,9 @@ const processTimeSlots = (slots: any[], dateStr: string) => {
   );
 
   return slots.map((slot, index) => {
-    let isAvailable = slot.status === "available";
+    // Regular slots use status; continuous chain starts use available: true
+    let isAvailable =
+      slot.status === "available" || slot.available === true;
 
     // If it's today, check if the slot time has passed
     if (isToday && isAvailable) {
@@ -1583,6 +1986,9 @@ const processTimeSlots = (slots: any[], dateStr: string) => {
       price: slot.price,
       isSpecialPricing: slot.is_special_pricing,
       specialPricingLabel: slot.special_pricing_label,
+      // Keep continuous chain payload so selectSlot can lock all themes
+      chain: slot.chain,
+      chainTotalMinutes: slot.chainTotalMinutes,
       originalSlot: slot,
     };
   });
@@ -1620,17 +2026,11 @@ const selectDate = async (dateStr: string) => {
         } else {
           packageAutoReorderNotice.value = false;
         }
-        continuousChainStarts.value = chainResult.starts;
+        continuousChainStarts.value = chainResult.starts.filter(
+          (row) => row.available !== false,
+        );
         timeSlots.value = processTimeSlots(
-          chainResult.starts.map((row) => ({
-            id: `chain-start-${row.startTime}`,
-            start: row.startTime,
-            end: row.chain[row.chain.length - 1]?.endTime || row.startTime,
-            available: true,
-            price: 0,
-            isSpecialPricing: false,
-            chain: row,
-          })),
+          mapPackageChainStartsToSlots(chainResult.starts),
           dateStr,
         );
       } else {
@@ -1674,8 +2074,263 @@ const formatTimeForDisplay = (time: string): string => {
   return `${displayHour}:${minutes} ${ampm}`;
 };
 
+function normalizeHm(time: string): string {
+  if (!time) return "";
+  const [h = "0", m = "00"] = time.split(":");
+  return `${String(parseInt(h, 10)).padStart(2, "0")}:${String(m).padStart(2, "0").slice(0, 2)}`;
+}
+
+function slotRawStart(slot: any): string {
+  const raw =
+    slot?.originalSlot?.start ||
+    slot?.originalSlot?.startTime ||
+    slot?.segmentStart ||
+    "";
+  return normalizeHm(typeof raw === "string" ? raw : "");
+}
+
+/** Map chain-slot API rows to timing chips (shared package total on disabled). */
+function mapPackageChainStartsToSlots(
+  starts: Array<{
+    startTime: string;
+    available: boolean;
+    chain: Array<{
+      themeId: string;
+      sequence: number;
+      startTime: string;
+      endTime: string;
+    }>;
+  }>,
+) {
+  const bookableRows = starts.filter(
+    (row) => row.available !== false && row.chain?.length,
+  );
+  const bookableTotals = bookableRows
+    .map((row) => {
+      const first = row.chain[0];
+      const last = row.chain[row.chain.length - 1];
+      if (!first || !last) return 0;
+      return Math.max(
+        0,
+        timeToMinutes(last.endTime) - timeToMinutes(first.startTime),
+      );
+    })
+    .filter((mins) => mins > 0);
+  const packageWindowMinutes =
+    bookableTotals[0] ||
+    packageThemes.value.reduce(
+      (sum, theme) => sum + (theme.durationMinutes || 0),
+      0,
+    );
+
+  // Follow-on segment time → parent bookable chain (e.g. 12:30 → 12:00 chain)
+  const chainByFollowOnStart = new Map<
+    string,
+    (typeof starts)[number]
+  >();
+  for (const row of bookableRows) {
+    const firstKey = normalizeHm(row.chain[0]?.startTime || row.startTime);
+    for (const seg of row.chain) {
+      const key = normalizeHm(seg.startTime);
+      if (!key || key === firstKey) continue;
+      if (!chainByFollowOnStart.has(key)) {
+        chainByFollowOnStart.set(key, row);
+      }
+    }
+  }
+
+  return starts.map((row) => {
+    const first = row.chain[0];
+    const last = row.chain[row.chain.length - 1];
+    const forwardBookable = row.available !== false;
+    const parentViaFollowOn = !forwardBookable
+      ? chainByFollowOnStart.get(normalizeHm(row.startTime))
+      : undefined;
+    // Enable times that cannot start forward but belong to an earlier bookable chain
+    const resolved = forwardBookable ? row : parentViaFollowOn || null;
+    const isSelectable = !!resolved;
+    const resolvedFirst = resolved?.chain?.[0];
+    const resolvedLast = resolved?.chain?.[resolved.chain.length - 1];
+    const chainWindow =
+      resolvedFirst && resolvedLast
+        ? Math.max(
+            0,
+            timeToMinutes(resolvedLast.endTime) -
+              timeToMinutes(resolvedFirst.startTime),
+          )
+        : 0;
+    const totalMins = isSelectable
+      ? chainWindow || packageWindowMinutes
+      : packageWindowMinutes;
+    return {
+      id: `chain-start-${row.startTime}`,
+      start: row.startTime,
+      end: isSelectable
+        ? resolvedLast?.endTime || row.startTime
+        : first?.endTime || row.startTime,
+      available: isSelectable,
+      price: 0,
+      isSpecialPricing: false,
+      chain: resolved,
+      chainTotalMinutes: totalMins,
+      entersViaFollowOn: !!parentViaFollowOn,
+    };
+  });
+}
+
+/** Continuous: start + every follow-on chain time selected in the timing grid */
+function isTimingOptionSelected(slot: any): boolean {
+  if (isMultipleSlotEnabled.value) {
+    return selectedSlots.value.some((s) => s.id === slot.id);
+  }
+  if (isContinuousPackage.value && selectedChain.value?.chain?.length) {
+    const raw = slotRawStart(slot);
+    if (!raw) return selectedSlot.value?.id === slot.id;
+    return selectedChain.value.chain.some(
+      (seg) => normalizeHm(seg.startTime) === raw,
+    );
+  }
+  return selectedSlot.value?.id === slot.id;
+}
+
+/**
+ * Continuous timing chips: start options, plus selected-chain follow-on times
+ * that are not themselves a start option (highlight without leaving a grid hole).
+ */
+const continuousTimingOptions = computed(() => {
+  if (!isContinuousPackage.value) return timeSlots.value;
+  const chain = selectedChain.value?.chain;
+  if (!chain?.length) return timeSlots.value;
+
+  const firstKey = normalizeHm(chain[0]?.startTime || "");
+  const slots = timeSlots.value.map((s) => {
+    const copy = { ...s };
+    const raw = slotRawStart(copy);
+    const seg = chain.find((c) => normalizeHm(c.startTime) === raw);
+    if (seg && raw && raw !== firstKey) {
+      copy.end = formatTimeForDisplay(seg.endTime);
+      copy.isChainFollowOn = true;
+    }
+    return copy;
+  });
+  const present = new Set(slots.map((s) => slotRawStart(s)).filter(Boolean));
+
+  for (const seg of chain) {
+    const key = normalizeHm(seg.startTime);
+    if (!key || present.has(key)) continue;
+    present.add(key);
+    slots.push({
+      id: `chain-seg-${seg.themeId}-${seg.startTime}`,
+      start: formatTimeForDisplay(seg.startTime),
+      end: formatTimeForDisplay(seg.endTime),
+      available: true,
+      price: 0,
+      isSpecialPricing: false,
+      chain: null,
+      isChainFollowOn: true,
+      segmentStart: seg.startTime,
+      originalSlot: { start: seg.startTime, startTime: seg.startTime },
+    });
+  }
+
+  return slots.sort(
+    (a, b) =>
+      timeToMinutes(slotRawStart(a) || "00:00") -
+      timeToMinutes(slotRawStart(b) || "00:00"),
+  );
+});
+
+const timingOptionsForGrid = computed(() =>
+  isContinuousPackage.value ? continuousTimingOptions.value : timeSlots.value,
+);
+
+/** Morning (<12) / Afternoon (>=12) sections for scannable slot grid */
+const timingSlotSections = computed(() => {
+  const slots = timingOptionsForGrid.value;
+  if (!slots.length) return [];
+
+  const morning: any[] = [];
+  const afternoon: any[] = [];
+  for (const slot of slots) {
+    const mins = timeToMinutes(slotRawStart(slot) || "00:00");
+    if (mins < 12 * 60) morning.push(slot);
+    else afternoon.push(slot);
+  }
+
+  const sections: Array<{ key: string; label: string; slots: any[] }> = [];
+  if (morning.length) {
+    sections.push({
+      key: "morning",
+      label: t("morning"),
+      slots: morning,
+    });
+  }
+  if (afternoon.length) {
+    sections.push({
+      key: "afternoon",
+      label: t("afternoon"),
+      slots: afternoon,
+    });
+  }
+  return sections;
+});
+
+function continuousSlotTotalLabel(slot: any): string | null {
+  const mins =
+    slot.chainTotalMinutes ||
+    slot.originalSlot?.chainTotalMinutes ||
+    (slot.chain?.chain?.length
+      ? Math.max(
+          0,
+          timeToMinutes(
+            slot.chain.chain[slot.chain.chain.length - 1]?.endTime || "00:00",
+          ) - timeToMinutes(slot.chain.chain[0]?.startTime || "00:00"),
+        )
+      : 0);
+  if (!mins) return null;
+  return t("minsTotal").replace("{n}", String(mins));
+}
+
+/** Shared chip label: start + duration subline (theme and package) */
+function slotChipDurationLabel(slot: any): string | null {
+  const continuous = continuousSlotTotalLabel(slot);
+  if (continuous) return continuous;
+
+  const startRaw =
+    slotRawStart(slot) ||
+    slot.originalSlot?.start ||
+    "";
+  const endRaw =
+    slot.originalSlot?.end ||
+    (typeof slot.end === "string" && !slot.end.includes(" ")
+      ? slot.end
+      : "");
+  if (startRaw && endRaw) {
+    const mins = Math.max(0, timeToMinutes(endRaw) - timeToMinutes(startRaw));
+    if (mins > 0) return t("minsTotal").replace("{n}", String(mins));
+  }
+  if (selectedTheme.value?.duration_minutes) {
+    return t("minsTotal").replace(
+      "{n}",
+      String(selectedTheme.value.duration_minutes),
+    );
+  }
+  return slot.end ? String(slot.end) : null;
+}
+
+function chainSegmentGapMinutes(
+  prev: { endTime: string },
+  next: { startTime: string },
+): number {
+  return Math.max(
+    0,
+    timeToMinutes(next.startTime) - timeToMinutes(prev.endTime),
+  );
+}
+
 const selectSlot = (slot: any) => {
   if (!slot.available) return;
+  if (isContinuousPackage.value && slot.isChainFollowOn) return;
 
   if (isMultipleSlotEnabled.value) {
     // Toggle: add if not selected, remove if already selected
@@ -1691,11 +2346,19 @@ const selectSlot = (slot: any) => {
         ? selectedSlots.value[selectedSlots.value.length - 1]
         : null;
   } else {
-    // Original single-select behavior
-    selectedSlot.value = slot;
-    if (isContinuousPackage.value && slot.chain) {
-      setSelectedChain(slot.chain);
+    const chain = slot.chain || slot.originalSlot?.chain;
+    if (isContinuousPackage.value && chain) {
+      setSelectedChain(chain);
+      // Selecting a follow-on time (e.g. 12:30) snaps to the real chain start (12:00)
+      const startKey = normalizeHm(
+        chain.startTime || chain.chain?.[0]?.startTime || "",
+      );
+      const startChip = startKey
+        ? timeSlots.value.find((s) => slotRawStart(s) === startKey)
+        : null;
+      selectedSlot.value = startChip || slot;
     } else {
+      selectedSlot.value = slot;
       setSelectedChain(null);
     }
   }
@@ -2159,8 +2822,83 @@ const scrollToSelectedDate = (dateStr?: string) => {
 
 const CONTEXT_TIME_PILL_LIMIT = 3;
 
+const contextBanner = computed(() => {
+  if (isPackageMode.value && activePackage.value) {
+    const pkg = activePackage.value;
+    return {
+      title: pkg.name,
+      // Mode only. No theme progress, no current theme name.
+      subtitle: isContinuousPackage.value
+        ? t("packageContinuous")
+        : t("packageSeparated"),
+      image: pkg.images?.[0] || selectedTheme.value?.images?.[0] || null,
+      alt: pkg.name,
+    };
+  }
+  if (selectedTheme.value) {
+    return {
+      title: selectedTheme.value.name,
+      subtitle: null as string | null,
+      image: selectedTheme.value.images?.[0] || null,
+      alt: selectedTheme.value.name,
+    };
+  }
+  return null;
+});
+
+/** Sticky banner running total (theme/package + special date when known) */
+const contextBannerPrice = computed(() => {
+  if (isPackageMode.value && activePackage.value) {
+    return activePackage.value.basePrice;
+  }
+  if (!selectedTheme.value) return null;
+
+  if (
+    typeof selectedSlot.value?.price === "number" &&
+    selectedSlot.value.price > 0
+  ) {
+    return selectedSlot.value.price;
+  }
+
+  if (isSpecialDateSelected.value && datePricingInfo.value?.length) {
+    const info = datePricingInfo.value[0]!;
+    if (info.minPrice === info.maxPrice) return info.minPrice;
+    return info.minPrice;
+  }
+
+  return selectedTheme.value.base_price;
+});
+
+const dateStripMonthLabel = computed(() => {
+  const focus = selectedDate.value || dates.value[0]?.date;
+  if (!focus) return "";
+  const d = new Date(focus + "T00:00:00");
+  if (Number.isNaN(d.getTime())) return "";
+  return d.toLocaleString("default", { month: "long", year: "numeric" });
+});
+
+const hasSpecialDatesInStrip = computed(() =>
+  dates.value.some((d) => d.isSpecial && !d.isBlackout),
+);
+
 const contextSchedule = computed(() => {
   if (!selectedDate.value) return null;
+
+  if (
+    isContinuousPackage.value &&
+    selectedChain.value?.chain?.length &&
+    selectedSlot.value
+  ) {
+    const chain = selectedChain.value.chain;
+    const first = chain[0]!;
+    const last = chain[chain.length - 1]!;
+    return {
+      date: formatDate(selectedDate.value),
+      pills: [] as string[],
+      more: 0,
+      singleTime: `${formatTimeForDisplay(first.startTime)} - ${formatTimeForDisplay(last.endTime)}`,
+    };
+  }
 
   const hasMulti =
     isMultipleSlotEnabled.value && selectedSlots.value.length > 0;
@@ -2183,7 +2921,7 @@ const contextSchedule = computed(() => {
     date: formatDate(selectedDate.value),
     pills: [] as string[],
     more: 0,
-    singleTime: `${selectedSlot.value.start} – ${selectedSlot.value.end}`,
+    singleTime: `${selectedSlot.value.start} - ${selectedSlot.value.end}`,
   };
 });
 
@@ -2544,34 +3282,40 @@ const nextStep = async () => {
 
       // Editing a theme from summary/customer: save and return
       if (packageEditReturnStep.value != null) {
+        applySameDetailsToRemainingSets.value = false;
         returnFromPackageSessionEdit();
         return;
       }
 
       if (!isLastPackageTheme.value) {
+        if (applySameDetailsToRemainingSets.value) {
+          // Back-to-back: remaining sessions already exist; apply and finish
+          if (isContinuousPackage.value && selectedChain.value) {
+            await applyCurrentDetailsToRemainingPackageThemes({
+              pax: draft.pax,
+              addons: draft.addons,
+            });
+            await finishPackageAfterAllThemeDetails();
+            return;
+          }
+
+          // Separated: remember details and prefill later theme steps
+          packageDetailsTemplate.value = {
+            pax: draft.pax,
+            addons: { ...draft.addons },
+          };
+          applySameDetailsToRemainingSets.value = false;
+          advanceSequence();
+          await beginNextPackageTheme();
+          return;
+        }
+
         advanceSequence();
         await beginNextPackageTheme();
         return;
       }
 
-      const sessions = allSessionsIncludingCurrent(null);
-      if (isCartModeEnabled.value) {
-        const confirmed = await showAddToCartConfirmationDialog();
-        if (!confirmed) return;
-        pushPackageSessionsToCart(sessions);
-        clearPackage();
-        selectedTheme.value = null;
-        selectedDate.value = null;
-        selectedSlot.value = null;
-        selectedSlots.value = [];
-        selectedAddons.value = {};
-        confirmedSlot.value = null;
-        confirmedSlots.value = [];
-        currentStep.value = 4;
-        return;
-      }
-
-      currentStep.value = 4;
+      await finishPackageAfterAllThemeDetails();
       return;
     }
 
@@ -2730,34 +3474,9 @@ const nextStep = async () => {
         const paymentType =
           studioStore.websiteSettings?.paymentType || "deposit";
 
-        // Calculate total payment amount based on payment type
-        let totalPaymentAmount = 0;
-        for (let i = 0; i < cart.value.length; i++) {
-          const item = cart.value[i];
-          const itemDiscount = calculateProportionalDiscount(i);
-          const itemTotal = item.total;
-
-          if (paymentType === "deposit") {
-            const rawDeposit =
-              item.theme.deposit_amount !== null &&
-              item.theme.deposit_amount !== undefined
-                ? item.theme.deposit_amount
-                : Math.round(
-                    itemTotal *
-                      ((studioStore.studio?.settings.deposit_percentage || 50) /
-                        100),
-                  );
-            const itemBalance = itemTotal - rawDeposit;
-            const remainingDiscount = Math.max(0, itemDiscount - itemBalance);
-            const effectiveDeposit = Math.max(
-              0,
-              rawDeposit - remainingDiscount,
-            );
-            totalPaymentAmount += effectiveDeposit;
-          } else {
-            totalPaymentAmount += itemTotal - itemDiscount;
-          }
-        }
+        // Same source as summary / pay button (includes package deposit rules)
+        const totalPaymentAmount =
+          paymentAmount.value <= 0 ? 0 : paymentAmount.value;
 
         const { result } = await submitPublicBookingCheckout({
           batchRequest,
@@ -2856,14 +3575,13 @@ const nextStep = async () => {
               | "full"
               | "deposit") || "full";
 
-          const payable = Math.max(
-            0,
-            effectiveSingleModeTotal.value - discountAmount.value,
-          );
+          // Must match server initiatePayment (deposit vs full), not always grand total
+          const amountToSend =
+            paymentAmount.value <= 0 ? 0 : paymentAmount.value;
           const { result } = await submitPublicBookingCheckout({
             batchRequest,
             paymentType,
-            amount: payable,
+            amount: amountToSend,
             clearBookingState: clearPersistedBookingState,
           });
           clearPackage();
@@ -3036,13 +3754,30 @@ const nextStep = async () => {
 
 const prevStep = async () => {
   if (currentStep.value > 1) {
-    // Cancel package theme edit: leave date step back to summary/customer
+    // Cancel package theme edit: leave date/pax step back to summary/customer
     if (
       isPackageMode.value &&
       packageEditReturnStep.value != null &&
-      currentStep.value === 2
+      (currentStep.value === 2 || currentStep.value === 3)
     ) {
       returnFromPackageSessionEdit();
+      return;
+    }
+
+    // Back-to-back package: from set N details, go to set N-1 details (keep holds)
+    if (
+      currentStep.value === 3 &&
+      isPackageMode.value &&
+      isContinuousPackage.value &&
+      selectedChain.value &&
+      currentSequenceIndex.value > 0
+    ) {
+      const draft = buildCurrentPackageDraft();
+      if (draft) stashCurrentSession(draft);
+      const prevMeta = packageThemes.value[currentSequenceIndex.value - 1];
+      if (prevMeta) {
+        await loadPackageThemeOntoForm(prevMeta.sequence);
+      }
       return;
     }
 
@@ -3090,6 +3825,18 @@ const prevStep = async () => {
       cartItemCount.value === 0
     ) {
       currentStep.value = 1;
+    }
+
+    // Package continuous: returning to pax step should show the current set's saved details
+    if (
+      isPackageMode.value &&
+      isContinuousPackage.value &&
+      currentStep.value === 3
+    ) {
+      const meta = packageThemes.value[currentSequenceIndex.value];
+      if (meta && canEditPackageSet(meta.sequence)) {
+        await loadPackageThemeOntoForm(meta.sequence);
+      }
     }
   } else {
     router.back();
@@ -3323,6 +4070,84 @@ const packageSummarySessions = computed(() => {
   return allSessionsIncludingCurrent(buildCurrentPackageDraft());
 });
 
+type CartDisplayGroup =
+  | {
+      type: "package";
+      key: string;
+      packageId: string;
+      bookingGroupId: string;
+      name: string;
+      cover: string;
+      items: BookingCartItem[];
+      indices: number[];
+      total: number;
+    }
+  | {
+      type: "session";
+      key: string;
+      item: BookingCartItem;
+      index: number;
+    };
+
+/** Cart / summary rows: one card per package group, not per theme. */
+const cartDisplayGroups = computed((): CartDisplayGroup[] => {
+  const groups: CartDisplayGroup[] = [];
+  const seenPackageGroups = new Set<string>();
+
+  cart.value.forEach((item, index) => {
+    if (item.packageId && item.bookingGroupId) {
+      const key = `${item.packageId}:${item.bookingGroupId}`;
+      if (seenPackageGroups.has(key)) return;
+      seenPackageGroups.add(key);
+
+      const members = cart.value
+        .map((it, i) => ({ it, i }))
+        .filter(
+          ({ it }) =>
+            it.packageId === item.packageId &&
+            it.bookingGroupId === item.bookingGroupId,
+        )
+        .sort(
+          (a, b) => (a.it.packageSequence ?? 0) - (b.it.packageSequence ?? 0),
+        );
+
+      const pkg = studioStore.packages.find((p) => p.id === item.packageId);
+      groups.push({
+        type: "package",
+        key,
+        packageId: item.packageId,
+        bookingGroupId: item.bookingGroupId,
+        name: pkg?.name || t("packages"),
+        cover:
+          pkg?.images?.[0] || members[0]?.it.theme.images?.[0] || "",
+        items: members.map((m) => m.it),
+        indices: members.map((m) => m.i),
+        total: members.reduce((sum, m) => sum + m.it.total, 0),
+      });
+      return;
+    }
+
+    groups.push({
+      type: "session",
+      key: item.id,
+      item,
+      index,
+    });
+  });
+
+  return groups;
+});
+
+async function removePackageGroupFromCart(bookingGroupId: string) {
+  const indices = cart.value
+    .map((item, i) => (item.bookingGroupId === bookingGroupId ? i : -1))
+    .filter((i) => i >= 0)
+    .sort((a, b) => b - a);
+  for (const index of indices) {
+    await removeCartItem(index);
+  }
+}
+
 const packageCoverImage = computed(() => {
   if (!activePackage.value) return "";
   return (
@@ -3429,6 +4254,17 @@ const depositPercentage = computed(() => {
 
 // Single item deposit amount (scales with multi-slot count; respects addonsApplyTo)
 const singleItemDepositAmount = computed(() => {
+  if (isPackageMode.value && activePackage.value) {
+    const draft = buildCurrentPackageDraft();
+    const sessions = allSessionsIncludingCurrent(draft);
+    return packageDepositPayNow(
+      sessions.map((s) => ({
+        sequence: s.sequence,
+        extrasTotal: s.extrasTotal,
+      })),
+    );
+  }
+
   if (!selectedTheme.value) return 0;
 
   const slotCount = isMultipleSlotEnabled.value
@@ -3468,9 +4304,55 @@ const cartDepositPerItem = computed(() => {
   });
 });
 
+/** Package deposit: seq-1 uses package deposit; later rows charge full extras now (matches API). */
+function packageDepositPayNow(sessions: {
+  sequence: number;
+  extrasTotal: number;
+}[]): number {
+  if (!activePackage.value) return 0;
+  const pkgDeposit =
+    activePackage.value.depositAmount != null
+      ? activePackage.value.depositAmount
+      : activePackage.value.basePrice;
+  const trailingExtras = sessions
+    .filter((s) => s.sequence !== 1)
+    .reduce((sum, s) => sum + s.extrasTotal, 0);
+  return pkgDeposit + trailingExtras;
+}
+
+function isPurePackageCartItems(
+  items: { packageId?: string; bookingGroupId?: string }[],
+): boolean {
+  if (items.length === 0) return false;
+  const packageCartId = items[0]?.packageId;
+  const packageGroupId = items[0]?.bookingGroupId;
+  return !!(
+    packageCartId &&
+    packageGroupId &&
+    items.every(
+      (item) =>
+        item.packageId === packageCartId &&
+        item.bookingGroupId === packageGroupId,
+    )
+  );
+}
+
 // Cart total deposit amount (sum of RAW deposits for all cart items - discount from balance first)
 const cartDepositTotal = computed(() => {
   if (!isCartModeEnabled.value || cart.value.length === 0) return 0;
+  if (isPurePackageCartItems(cart.value)) {
+    const pkgId = cart.value[0]?.packageId;
+    const pkg =
+      studioStore.packages.find((p) => p.id === pkgId) || activePackage.value;
+    if (pkg) {
+      const pkgDeposit =
+        pkg.depositAmount != null ? pkg.depositAmount : pkg.basePrice;
+      const trailingExtras = cart.value
+        .filter((item) => item.packageSequence !== 1)
+        .reduce((sum, item) => sum + item.total, 0);
+      return pkgDeposit + trailingExtras;
+    }
+  }
   return cartDepositPerItem.value.reduce((sum, d) => sum + d, 0);
 });
 
@@ -3674,7 +4556,10 @@ const depositExplanation = computed(() => {
     : 1;
   if (theme.deposit_amount != null && theme.deposit_amount !== undefined) {
     return {
-      key: "depositFixedPerSession" as const,
+      key:
+        slotCount === 1
+          ? ("depositFixedPerSession" as const)
+          : ("depositFixedPerSessions" as const),
       params: {
         amount: formatPriceWhole(theme.deposit_amount),
         count: slotCount,
@@ -3894,6 +4779,78 @@ const specialPricingAmount = computed(() => {
 
   return slotPrice - basePrice; // Returns the surcharge/discount amount in sen
 });
+
+/** Clear special-date callout lines for the amber card */
+const specialDateCalloutLines = computed(() => {
+  if (!isSpecialDateSelected.value || !selectedTheme.value) return [];
+
+  const basePrice = selectedTheme.value.base_price;
+  const lines: Array<{ title: string; detail?: string }> = [];
+
+  if (datePricingInfo.value?.length) {
+    for (const info of datePricingInfo.value) {
+      const priceLabel =
+        info.minPrice === info.maxPrice
+          ? `RM${formatPriceWhole(info.minPrice)}`
+          : `RM${formatPriceWhole(info.minPrice)} - RM${formatPriceWhole(info.maxPrice)}`;
+
+      let detail: string | undefined;
+      if (info.minDiff !== 0 || info.maxDiff !== 0) {
+        const same = info.minDiff === info.maxDiff;
+        const amt = same
+          ? `${info.minDiff > 0 ? "+" : "-"}RM${formatPriceWhole(Math.abs(info.minDiff))}`
+          : `${info.minDiff > 0 ? "+" : "-"}RM${formatPriceWhole(Math.abs(info.minDiff))} to ${info.maxDiff > 0 ? "+" : "-"}RM${formatPriceWhole(Math.abs(info.maxDiff))}`;
+        detail = `${amt} ${
+          info.minDiff > 0
+            ? t("specialPriceSurcharge")
+            : t("specialPriceDiscount")
+        }`;
+      }
+
+      lines.push({
+        title: `${info.label || t("specialDatePricing")}: ${priceLabel}`,
+        detail,
+      });
+    }
+    return lines;
+  }
+
+  if (specialPricingMessage.value && specialPricingAmount.value !== 0) {
+    lines.push({
+      title: `${specialPricingMessage.value}: ${
+        specialPricingAmount.value > 0 ? "+" : "-"
+      }RM${formatPriceWhole(Math.abs(specialPricingAmount.value))}`,
+    });
+    return lines;
+  }
+
+  // Rules fallback before slots load
+  const rules = selectedDatePricingRules.value;
+  if (rules.length > 0) {
+    for (const rule of rules) {
+      if (rule.rule_type === "fixed_price") {
+        lines.push({
+          title: `${rule.name || t("specialDatePricing")}: RM${formatPriceWhole(rule.value)}`,
+        });
+      } else {
+        const approx = Math.round(basePrice * (1 + rule.value / 100));
+        const diff = approx - basePrice;
+        lines.push({
+          title: `${rule.name || t("specialDatePricing")}: RM${formatPriceWhole(approx)}`,
+          detail: `${diff > 0 ? "+" : "-"}RM${formatPriceWhole(Math.abs(diff))} ${
+            diff > 0 ? t("specialPriceSurcharge") : t("specialPriceDiscount")
+          }`,
+        });
+      }
+    }
+    return lines;
+  }
+
+  lines.push({
+    title: `${t("specialDatePricing")}: RM${formatPriceWhole(basePrice)}`,
+  });
+  return lines;
+});
 // ============================================
 // Auto-Save Booking State (debounced)
 // ============================================
@@ -3912,12 +4869,20 @@ watch(
     selectedAddons,
     addonsApplyTo,
     termsAccepted,
+    activePackage,
+    bookingGroupId,
+    currentSequenceIndex,
+    completedSessions,
+    orderedThemeIds,
+    orderConfirmed,
+    selectedChain,
   ],
   () => {
     if (!studioStore.studio) return;
 
     const hasMeaningfulProgress =
       selectedTheme.value ||
+      activePackage.value ||
       currentStep.value > 1 ||
       (cart.value && cart.value.length > 0);
 
@@ -3943,6 +4908,18 @@ watch(
       customerInfo: customerInfo.value,
       currentStep: currentStep.value,
       termsAccepted: termsAccepted.value,
+      packageState: activePackage.value
+        ? {
+            packageId: activePackage.value.id,
+            packageName: activePackage.value.name,
+            bookingGroupId: bookingGroupId.value,
+            currentSequenceIndex: currentSequenceIndex.value,
+            completedSessions: completedSessions.value,
+            orderedThemeIds: orderedThemeIds.value,
+            orderConfirmed: orderConfirmed.value,
+            selectedChain: selectedChain.value,
+          }
+        : null,
       savedAt: new Date().toISOString(),
     });
   },
@@ -4005,93 +4982,111 @@ watch(
           v-if="
             currentStep > 1 &&
             currentStep <= (isCartModeEnabled ? 5 : 5) &&
-            selectedTheme &&
+            contextBanner &&
             currentStep !== (isCartModeEnabled ? 7 : 6)
           "
           class="bk-context-strip animate-fade-in"
         >
-          <div class="flex items-center gap-3 px-4 py-2.5 sm:px-6">
+          <div class="bk-context-row">
             <div class="bk-context-media">
               <img
-                v-if="selectedTheme.images?.[0]"
-                :src="selectedTheme.images[0]"
-                :alt="selectedTheme.name"
+                v-if="contextBanner.image"
+                :src="contextBanner.image"
+                :alt="contextBanner.alt"
                 class="h-full w-full object-cover"
               />
               <div
                 v-else
                 class="flex h-full w-full items-center justify-center text-[var(--bk-faint)]"
               >
-                <ImageIcon class="h-4 w-4" />
+                <ImageIcon class="h-3.5 w-3.5" />
               </div>
             </div>
 
-            <div class="min-w-0 flex-1">
-              <p
-                v-if="isPackageMode && activePackage"
-                class="truncate text-[11px] font-medium text-[var(--bk-muted)]"
-              >
-                {{ activePackage.name }}
-                <template v-if="isContinuousPackage">
-                  · {{ t("packageContinuous") }}
-                </template>
-                · {{ t("packageThemeOf") }} {{ packageProgressLabel }}
-              </p>
-              <p class="truncate text-sm font-semibold text-[var(--bk-text)]">
-                {{ selectedTheme.name }}
-              </p>
-              <div
-                v-if="contextSchedule"
-                class="mt-1 space-y-1.5"
-              >
-                <p class="truncate text-xs font-medium text-[var(--bk-muted)]">
-                  {{ contextSchedule.date
-                  }}<span v-if="contextSchedule.singleTime">
-                    · {{ contextSchedule.singleTime }}
-                  </span>
-                </p>
-                <div
-                  v-if="contextSchedule.pills.length"
-                  class="flex flex-wrap items-center gap-1"
-                >
+            <div class="bk-context-body">
+              <div class="bk-context-heading">
+                <div class="bk-context-title-row">
+                  <p class="bk-context-title">{{ contextBanner.title }}</p>
                   <span
-                    v-for="(pill, idx) in contextSchedule.pills"
-                    :key="`${pill}-${idx}`"
-                    class="bk-time-pill"
+                    v-if="contextBanner.subtitle"
+                    class="bk-context-mode"
                   >
-                    {{ pill }}
-                  </span>
-                  <span
-                    v-if="contextSchedule.more > 0"
-                    class="bk-time-pill bk-time-pill--more"
-                  >
-                    +{{ contextSchedule.more }}
+                    {{ contextBanner.subtitle }}
                   </span>
                 </div>
+                <div class="flex shrink-0 items-center gap-2.5">
+                  <span
+                    v-if="contextBannerPrice != null"
+                    class="bk-context-price"
+                  >
+                    RM{{ formatPriceWhole(contextBannerPrice) }}
+                  </span>
+                  <button
+                    type="button"
+                    class="bk-context-change"
+                    @click="handleChangeTheme"
+                  >
+                    {{
+                      isPackageMode ? t("changePackage") : t("changeTheme")
+                    }}
+                  </button>
+                </div>
               </div>
-              <p v-else class="mt-0.5 text-xs font-medium text-[var(--bk-faint)]">
+
+              <div
+                v-if="contextSchedule?.pills?.length"
+                class="bk-context-pills"
+              >
+                <span class="bk-context-meta">{{ contextSchedule.date }}</span>
+                <span
+                  v-for="(pill, idx) in contextSchedule.pills"
+                  :key="`${pill}-${idx}`"
+                  class="bk-time-pill"
+                >
+                  {{ pill }}
+                </span>
+                <span
+                  v-if="contextSchedule.more > 0"
+                  class="bk-time-pill bk-time-pill--more"
+                >
+                  +{{ contextSchedule.more }}
+                </span>
+              </div>
+              <p
+                v-else-if="contextSchedule"
+                class="bk-context-meta"
+              >
+                <span>{{ contextSchedule.date }}</span>
+                <template v-if="contextSchedule.singleTime">
+                  <span class="bk-context-meta-sep" aria-hidden="true">·</span>
+                  <span>{{ contextSchedule.singleTime }}</span>
+                </template>
+              </p>
+              <p
+                v-else
+                class="bk-context-meta bk-context-meta--faint"
+              >
                 {{ t("selectDateAndTime") }}
               </p>
             </div>
-
-            <button
-              type="button"
-              class="shrink-0 text-sm text-[var(--bk-muted)] underline-offset-2 hover:text-[var(--bk-text)] hover:underline"
-              @click="handleChangeTheme"
-            >
-              {{ t("change") }}
-            </button>
           </div>
 
           <button
             v-if="confirmedSlot && holdExpiresAt && !isCartModeEnabled"
             type="button"
-            class="flex w-full items-center justify-center gap-1.5 border-t border-amber-100/80 bg-amber-50/80 py-1.5 text-[11px] font-medium text-amber-800"
+            class="bk-context-hold"
+            :aria-label="`${t('slotReservedFor').replace('{time}', holdCountdown || '')}. ${t('changeTime')}`"
             @click="prevStep"
           >
-            <Clock class="h-3 w-3" />
+            <Clock class="h-3 w-3 shrink-0" />
             <span>
-              {{ t("slotLocked") }} {{ holdCountdown }} · {{ t("change") }}
+              {{ t("slotReservedFor").split("{time}")[0] }}
+              <span class="bk-context-hold-time">{{ holdCountdown }}</span>
+              {{ t("slotReservedFor").split("{time}")[1] || "" }}
+              ·
+              <span class="underline underline-offset-2">{{
+                t("changeTime")
+              }}</span>
             </span>
           </button>
         </div>
@@ -4156,17 +5151,38 @@ watch(
                 >
                   <button
                     type="button"
-                    class="bk-theme-row-media"
-                    :class="{ 'cursor-zoom-in': !!packageCover(pkg) }"
+                    class="bk-theme-row-media bk-theme-row-media--lg"
+                    :class="{ 'cursor-zoom-in': packageHasGallery(pkg) }"
                     :aria-label="pkg.name"
-                    @click.stop="openPackageGallery(pkg)"
+                    @click.stop="
+                      packageHasGallery(pkg) ? openPackageGallery(pkg) : null
+                    "
                   >
+                    <div
+                      v-if="packageMediaCovers(pkg).length >= 2"
+                      class="bk-theme-row-media-split"
+                    >
+                      <img
+                        :src="packageMediaCovers(pkg)[0]"
+                        :alt="pkg.name"
+                      />
+                      <img
+                        :src="packageMediaCovers(pkg)[1]"
+                        alt=""
+                      />
+                    </div>
                     <img
-                      v-if="packageCover(pkg)"
-                      :src="packageCover(pkg)"
+                      v-else-if="packageMediaCovers(pkg)[0]"
+                      :src="packageMediaCovers(pkg)[0]"
                       :alt="pkg.name"
                       class="h-full w-full object-cover"
                     />
+                    <div
+                      v-else-if="studioLogoUrl"
+                      class="bk-theme-row-media-fallback"
+                    >
+                      <img :src="studioLogoUrl" :alt="pkg.name" />
+                    </div>
                     <div
                       v-else
                       class="flex h-full w-full items-center justify-center text-[var(--bk-faint)]"
@@ -4174,116 +5190,88 @@ watch(
                       <ImageIcon class="h-5 w-5" />
                     </div>
                   </button>
-                  <div class="min-w-0 flex-1">
-                    <h3 class="bk-title truncate text-[15px] sm:text-base">
-                      {{ pkg.name }}
-                    </h3>
+
+                  <div class="bk-theme-row-main">
+                    <div class="bk-theme-row-top">
+                      <div class="bk-theme-row-copy">
+                        <div class="bk-theme-row-badges">
+                          <span class="bk-theme-badge">
+                            {{
+                              pkg.timingMode === "continuous"
+                                ? t("packageContinuous")
+                                : t("packageSeparated")
+                            }}
+                          </span>
+                        </div>
+                        <h3 class="bk-theme-row-title">
+                          {{ pkg.name }}
+                        </h3>
+                      </div>
+                      <div class="bk-theme-row-aside">
+                        <span class="bk-theme-row-price">
+                          RM{{ formatPriceWhole(pkg.basePrice) }}
+                        </span>
+                        <span
+                          class="bk-theme-row-check"
+                          :class="{
+                            'bk-theme-row-check--on':
+                              activePackage?.id === pkg.id,
+                          }"
+                          aria-hidden="true"
+                        >
+                          <Check
+                            v-if="activePackage?.id === pkg.id"
+                            class="h-3 w-3"
+                          />
+                        </span>
+                      </div>
+                    </div>
+
                     <p
                       v-if="pkg.descriptionShort"
-                      class="mt-0.5 line-clamp-1 text-sm font-medium text-[var(--bk-muted)]"
+                      class="bk-theme-row-desc"
                     >
                       {{ pkg.descriptionShort }}
                     </p>
-                    <p
-                      class="mt-1 line-clamp-2 text-xs font-medium text-[var(--bk-muted)]"
-                    >
-                      <span class="text-[var(--bk-faint)]"
-                        >{{ t("packageIncludes") }}:</span
-                      >
-                      {{ packageIncludesLabel(pkg) }}
-                    </p>
-                    <p
-                      class="mt-1 text-[11px] font-medium text-[var(--bk-faint)]"
-                    >
-                      {{
-                        pkg.timingMode === "continuous"
-                          ? t("packageContinuous")
-                          : t("packageSeparated")
-                      }}
-                    </p>
-                  </div>
-                  <div class="flex shrink-0 items-center gap-2.5 sm:gap-3">
-                    <span
-                      class="text-[15px] font-semibold tabular-nums text-[var(--bk-text)] sm:text-base"
-                    >
-                      RM{{ formatPriceWhole(pkg.basePrice) }}
-                    </span>
-                    <span
-                      class="bk-theme-row-check"
-                      :class="{
-                        'bk-theme-row-check--on': activePackage?.id === pkg.id,
-                      }"
-                      aria-hidden="true"
-                    >
-                      <Check
-                        v-if="activePackage?.id === pkg.id"
-                        class="h-3 w-3"
-                      />
-                    </span>
+
+                    <div class="bk-theme-row-foot">
+                      <span>
+                        <span class="bk-theme-row-foot-label"
+                          >{{ t("packageIncludes") }}:</span
+                        >
+                        {{ packageIncludesLabel(pkg) }}
+                      </span>
+                      <template v-if="packageTotalDuration(pkg) > 0">
+                        <span aria-hidden="true">·</span>
+                        <span
+                          >{{ packageTotalDuration(pkg) }}
+                          {{ t("minutes") }}</span
+                        >
+                      </template>
+                    </div>
                   </div>
                 </li>
               </ul>
 
-              <div
-                v-if="
-                  isPackageMode &&
-                  canReorderThemes &&
-                  activePackage &&
-                  !orderConfirmed
-                "
-                class="mt-4 space-y-2 rounded-[var(--bk-radius)] border border-[var(--bk-line)] bg-[var(--bk-surface)]/40 p-3"
+              <button
+                v-if="isPackageMode && canReorderThemes && activePackage"
+                type="button"
+                class="mt-3 flex w-full items-center justify-between gap-3 rounded-[var(--bk-radius)] border border-[var(--bk-line)] bg-[var(--bk-surface)]/40 px-3 py-2.5 text-left transition-colors hover:bg-[var(--bk-surface)]"
+                @click="openSessionOrderDrawer"
               >
-                <div>
-                  <p class="text-sm font-semibold text-[var(--bk-text)]">
+                <span class="min-w-0">
+                  <span class="block text-sm font-semibold text-[var(--bk-text)]">
                     {{ t("packageReorderTitle") }}
-                  </p>
-                  <p class="mt-0.5 text-xs text-[var(--bk-muted)]">
-                    {{ t("packageReorderHint") }}
-                  </p>
-                </div>
-                <p
-                  v-if="packageAutoReorderNotice"
-                  class="rounded-lg bg-amber-50 px-2.5 py-2 text-xs font-medium text-amber-900"
-                >
-                  {{ t("packageAutoReordered") }}
-                </p>
-                <ul class="space-y-1.5">
-                  <li
-                    v-for="(themeId, index) in orderedThemeIds"
-                    :key="themeId"
-                    class="flex items-center gap-2 rounded-lg border border-[var(--bk-line)] bg-white px-2.5 py-2"
-                  >
-                    <span
-                      class="w-5 text-xs font-semibold tabular-nums text-[var(--bk-faint)]"
-                      >{{ index + 1 }}</span
-                    >
-                    <span class="min-w-0 flex-1 truncate text-sm font-medium">
-                      {{
-                        packageThemes.find((t) => t.themeId === themeId)
-                          ?.name || themeId
-                      }}
-                    </span>
-                    <button
-                      type="button"
-                      class="rounded p-1 text-[var(--bk-muted)] hover:bg-[var(--bk-surface)] hover:text-[var(--bk-text)] disabled:opacity-30"
-                      :disabled="index === 0"
-                      :aria-label="'Move up'"
-                      @click="onMovePackageTheme(index, -1)"
-                    >
-                      <ChevronUp class="h-4 w-4" />
-                    </button>
-                    <button
-                      type="button"
-                      class="rounded p-1 text-[var(--bk-muted)] hover:bg-[var(--bk-surface)] hover:text-[var(--bk-text)] disabled:opacity-30"
-                      :disabled="index === orderedThemeIds.length - 1"
-                      :aria-label="'Move down'"
-                      @click="onMovePackageTheme(index, 1)"
-                    >
-                      <ChevronDown class="h-4 w-4" />
-                    </button>
-                  </li>
-                </ul>
-              </div>
+                  </span>
+                  <span class="mt-0.5 block text-xs text-[var(--bk-muted)]">
+                    {{ orderedThemeIds.length }} {{ t("themesInPackage") }}
+                    <template v-if="!orderConfirmed">
+                      · {{ t("packageReorderHintShort") }}
+                    </template>
+                  </span>
+                </span>
+                <ChevronUp class="h-4 w-4 shrink-0 rotate-90 text-[var(--bk-faint)]" />
+              </button>
             </div>
 
             <h2
@@ -4307,12 +5295,15 @@ watch(
                 :key="`skeleton-${i}`"
                 class="bk-theme-row animate-pulse"
               >
-                <div class="h-14 w-14 shrink-0 rounded-[var(--bk-radius-sm)] bg-[var(--bk-surface)]" />
-                <div class="min-w-0 flex-1 space-y-2">
-                  <div class="h-4 w-1/3 rounded bg-[var(--bk-surface)]" />
-                  <div class="h-3 w-2/3 rounded bg-[var(--bk-surface)]" />
+                <div
+                  class="h-16 w-16 shrink-0 rounded-[var(--bk-radius-sm)] bg-[#efece6]"
+                />
+                <div class="min-w-0 flex-1 space-y-2 py-0.5">
+                  <div class="h-3 w-20 rounded bg-[#efece6]" />
+                  <div class="h-4 w-1/2 rounded bg-[#efece6]" />
+                  <div class="h-3 w-3/4 rounded bg-[#efece6]" />
+                  <div class="mt-2 h-3 w-2/3 rounded bg-[#efece6]" />
                 </div>
-                <div class="h-4 w-12 rounded bg-[var(--bk-surface)]" />
               </li>
             </ul>
 
@@ -4342,9 +5333,14 @@ watch(
               >
                 <button
                   type="button"
-                  class="bk-theme-row-media cursor-zoom-in"
+                  class="bk-theme-row-media"
+                  :class="{
+                    'cursor-zoom-in': !!theme.images?.[0],
+                  }"
                   :aria-label="theme.name"
-                  @click.stop="openGallery(theme)"
+                  @click.stop="
+                    theme.images?.[0] ? openGallery(theme) : null
+                  "
                 >
                   <img
                     v-if="theme.images?.[0]"
@@ -4352,6 +5348,12 @@ watch(
                     :alt="theme.name"
                     class="h-full w-full object-cover"
                   />
+                  <div
+                    v-else-if="studioLogoUrl"
+                    class="bk-theme-row-media-fallback"
+                  >
+                    <img :src="studioLogoUrl" :alt="theme.name" />
+                  </div>
                   <span
                     v-else
                     class="flex h-full w-full items-center justify-center text-[var(--bk-faint)]"
@@ -4360,47 +5362,55 @@ watch(
                   </span>
                 </button>
 
-                <div class="min-w-0 flex-1">
-                  <div class="flex flex-wrap items-baseline gap-x-2 gap-y-0.5">
-                    <h3 class="bk-title truncate text-[15px] sm:text-base">
-                      {{ theme.name }}
-                    </h3>
-                    <span
-                      v-if="theme.popular"
-                      class="rounded bg-[var(--bk-surface)] px-1.5 py-0.5 text-[11px] font-semibold capitalize text-[var(--bk-muted)]"
-                    >
-                      {{ t("popular") }}
-                    </span>
+                <div class="bk-theme-row-main">
+                  <div class="bk-theme-row-top">
+                    <div class="bk-theme-row-copy">
+                      <div
+                        v-if="theme.popular"
+                        class="bk-theme-row-badges"
+                      >
+                        <span class="bk-theme-badge">{{ t("popular") }}</span>
+                      </div>
+                      <h3 class="bk-theme-row-title">
+                        {{ theme.name }}
+                      </h3>
+                    </div>
+                    <div class="bk-theme-row-aside">
+                      <span class="bk-theme-row-price">
+                        RM{{ formatPriceWhole(theme.base_price) }}
+                      </span>
+                      <span
+                        class="bk-theme-row-check"
+                        :class="{
+                          'bk-theme-row-check--on':
+                            !isPackageMode && selectedTheme?.id === theme.id,
+                        }"
+                        aria-hidden="true"
+                      >
+                        <Check
+                          v-if="
+                            !isPackageMode && selectedTheme?.id === theme.id
+                          "
+                          class="h-3 w-3"
+                        />
+                      </span>
+                    </div>
                   </div>
+
                   <p
                     v-if="theme.description_short"
-                    class="mt-0.5 line-clamp-1 text-sm font-medium text-[var(--bk-muted)]"
+                    class="bk-theme-row-desc"
                   >
                     {{ theme.description_short }}
                   </p>
-                  <p class="mt-1 text-xs font-medium text-[var(--bk-faint)]">
-                    {{ theme.duration_minutes }} {{ t("minutes") }} ·
-                    {{ theme.base_pax }} {{ t("pax") }}
-                  </p>
-                </div>
 
-                <div class="flex shrink-0 items-center gap-2.5 sm:gap-3">
-                  <span class="text-[15px] font-semibold tabular-nums text-[var(--bk-text)] sm:text-base">
-                    RM{{ formatPriceWhole(theme.base_price) }}
-                  </span>
-                  <span
-                    class="bk-theme-row-check"
-                    :class="{
-                      'bk-theme-row-check--on':
-                        !isPackageMode && selectedTheme?.id === theme.id,
-                    }"
-                    aria-hidden="true"
-                  >
-                    <Check
-                      v-if="!isPackageMode && selectedTheme?.id === theme.id"
-                      class="h-3 w-3"
-                    />
-                  </span>
+                  <div class="bk-theme-row-foot">
+                    <span
+                      >{{ theme.duration_minutes }} {{ t("minutes") }}</span
+                    >
+                    <span aria-hidden="true">·</span>
+                    <span>{{ theme.base_pax }} {{ t("pax") }}</span>
+                  </div>
                 </div>
               </li>
             </ul>
@@ -4420,11 +5430,28 @@ watch(
           <!-- Step 2: Date & Time -->
           <div v-else-if="currentStep === 2" :key="2" class="space-y-8">
             <section class="space-y-4">
-              <div class="flex items-center justify-between">
-                <h2 class="bk-title text-sm">
-                  {{ t("date") }}
-                </h2>
-                <div class="flex items-center gap-1">
+              <div class="flex items-start justify-between gap-3">
+                <div class="min-w-0">
+                  <div class="flex flex-wrap items-center gap-x-2.5 gap-y-1">
+                    <h2 class="bk-title text-sm">
+                      {{ t("date") }}
+                    </h2>
+                    <span
+                      v-if="dateStripMonthLabel"
+                      class="text-xs font-medium text-[var(--bk-faint)]"
+                    >
+                      {{ dateStripMonthLabel }}
+                    </span>
+                    <span
+                      v-if="hasSpecialDatesInStrip"
+                      class="bk-date-legend"
+                    >
+                      <span class="bk-date-legend-dot" aria-hidden="true" />
+                      {{ t("specialRateLegend") }}
+                    </span>
+                  </div>
+                </div>
+                <div class="flex shrink-0 items-center gap-1">
                   <button
                     type="button"
                     class="flex h-8 w-8 items-center justify-center rounded-full text-[var(--bk-muted)] transition-colors hover:bg-[var(--bk-surface)] hover:text-[var(--bk-text)]"
@@ -4444,70 +5471,67 @@ watch(
                 </div>
               </div>
 
-              <div
-                ref="dateScroller"
-                class="-mx-4 flex snap-x gap-2.5 overflow-x-auto scroll-smooth px-4 pb-1 scrollbar-hide sm:-mx-6 sm:px-6"
-              >
-                <template v-if="loadingDates">
-                  <div
-                    v-for="i in 7"
-                    :key="`date-skeleton-${i}`"
-                    class="h-16 w-12 shrink-0 animate-pulse rounded-[var(--bk-radius-sm)] bg-[var(--bk-surface)] sm:h-[4.5rem] sm:w-14"
-                  />
-                </template>
-
-                <button
-                  v-else
-                  v-for="d in dates"
-                  :key="d.date"
-                  type="button"
-                  :data-date="d.date"
-                  :disabled="d.isBlackout"
-                  :aria-pressed="selectedDate === d.date"
-                  class="bk-date-chip"
-                  :class="
-                    d.isBlackout
-                      ? 'bk-date-chip--disabled'
-                      : selectedDate === d.date
-                        ? 'bk-date-chip--selected'
-                        : 'bk-date-chip--idle'
-                  "
-                  @click="!d.isBlackout && selectDate(d.date)"
+              <div class="bk-date-scroller-wrap">
+                <div
+                  ref="dateScroller"
+                  class="bk-date-scroller"
                 >
-                  <span
-                    class="text-[11px] capitalize"
+                  <template v-if="loadingDates">
+                    <div
+                      v-for="i in 7"
+                      :key="`date-skeleton-${i}`"
+                      class="h-16 w-12 shrink-0 animate-pulse rounded-[var(--bk-radius-sm)] bg-[var(--bk-surface)] sm:h-[4.5rem] sm:w-14"
+                    />
+                  </template>
+
+                  <button
+                    v-else
+                    v-for="d in dates"
+                    :key="d.date"
+                    type="button"
+                    :data-date="d.date"
+                    :disabled="d.isBlackout"
+                    :aria-pressed="selectedDate === d.date"
+                    class="bk-date-chip"
                     :class="
-                      selectedDate === d.date
-                        ? 'text-[var(--bk-primary-fg)]/70'
-                        : 'text-[var(--bk-muted)]'
+                      d.isBlackout
+                        ? 'bk-date-chip--disabled'
+                        : selectedDate === d.date
+                          ? 'bk-date-chip--selected'
+                          : 'bk-date-chip--idle'
                     "
+                    @click="!d.isBlackout && selectDate(d.date)"
                   >
-                    {{ d.weekday }}
-                  </span>
-                  <span class="text-lg font-medium leading-tight tabular-nums">
-                    {{ d.day }}
-                  </span>
-                  <span
-                    class="text-[11px] capitalize"
-                    :class="
-                      selectedDate === d.date
-                        ? 'text-[var(--bk-primary-fg)]/70'
-                        : 'text-[var(--bk-muted)]'
-                    "
-                  >
-                    {{ d.month }}
-                  </span>
-                  <span
-                    v-if="d.isSpecial && !d.isBlackout"
-                    class="absolute right-1.5 top-1.5 h-1.5 w-1.5 rounded-full"
-                    :class="
-                      selectedDate === d.date
-                        ? 'bg-[var(--bk-primary-fg)]'
-                        : 'bg-amber-500'
-                    "
-                    aria-hidden="true"
-                  />
-                </button>
+                    <span
+                      class="text-[11px] capitalize"
+                      :class="
+                        selectedDate === d.date
+                          ? 'text-white/70'
+                          : 'text-[var(--bk-muted)]'
+                      "
+                    >
+                      {{ d.weekday }}
+                    </span>
+                    <span class="text-lg font-medium leading-tight tabular-nums">
+                      {{ d.day }}
+                    </span>
+                    <span
+                      class="text-[11px] capitalize"
+                      :class="
+                        selectedDate === d.date
+                          ? 'text-white/70'
+                          : 'text-[var(--bk-muted)]'
+                      "
+                    >
+                      {{ d.month }}
+                    </span>
+                    <span
+                      v-if="d.isSpecial && !d.isBlackout"
+                      class="bk-date-dot"
+                      aria-hidden="true"
+                    />
+                  </button>
+                </div>
               </div>
 
               <!-- Blackout Date Info -->
@@ -4525,71 +5549,25 @@ watch(
               <!-- Special Date Info -->
               <div
                 v-if="isSpecialDateSelected && selectedDateInfo"
-                class="space-y-2 rounded-lg bg-amber-50 px-3 py-2.5 text-sm text-amber-900"
+                class="bk-special-callout"
               >
-                <p class="font-medium">{{ t("specialDate") }}</p>
-
-                <template v-if="datePricingInfo && datePricingInfo.length > 0">
-                  <div
-                    v-for="(info, idx) in datePricingInfo"
-                    :key="idx"
-                    class="space-y-0.5"
+                <div class="flex items-center gap-1.5 font-semibold">
+                  <Sparkles class="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+                  <span>{{ t("specialDate") }}</span>
+                </div>
+                <div
+                  v-for="(line, idx) in specialDateCalloutLines"
+                  :key="idx"
+                  class="space-y-0.5"
+                >
+                  <p class="font-medium tabular-nums">{{ line.title }}</p>
+                  <p
+                    v-if="line.detail"
+                    class="text-xs font-medium text-amber-800/80"
                   >
-                    <div class="flex items-baseline justify-between gap-3">
-                      <span>
-                        {{ info.label }}
-                        <span
-                          v-if="!info.appliesToAllSlots && info.hasTimeRange"
-                          class="text-amber-700"
-                        >
-                          · {{ info.earliestStart }} - {{ info.latestEnd }}
-                        </span>
-                      </span>
-                      <span
-                        v-if="info.appliesToAllSlots || info.hasTimeRange"
-                        class="shrink-0 font-medium tabular-nums"
-                      >
-                        RM{{ formatPriceWhole(info.minPrice) }}
-                        <template v-if="info.minPrice !== info.maxPrice">
-                          - RM{{ formatPriceWhole(info.maxPrice) }}
-                        </template>
-                      </span>
-                    </div>
-                    <p
-                      v-if="info.minDiff !== 0 || info.maxDiff !== 0"
-                      class="text-xs text-amber-700"
-                    >
-                      {{ info.minDiff > 0 ? "+" : "-" }}RM{{
-                        formatPriceWhole(Math.abs(info.minDiff))
-                      }}
-                      <template v-if="info.maxDiff !== info.minDiff">
-                        to {{ info.maxDiff > 0 ? "+" : "-" }}RM{{
-                          formatPriceWhole(Math.abs(info.maxDiff))
-                        }}
-                      </template>
-                      {{
-                        info.minDiff > 0
-                          ? t("specialPriceSurcharge") || "surcharge"
-                          : t("specialPriceDiscount") || "discount"
-                      }}
-                    </p>
-                  </div>
-                </template>
-
-                <p v-else-if="specialPricingMessage" class="flex justify-between gap-3">
-                  <span>{{ specialPricingMessage }}</span>
-                  <span class="shrink-0 font-medium tabular-nums">
-                    {{ specialPricingAmount > 0 ? "+" : "-" }}RM{{
-                      formatPriceWhole(Math.abs(specialPricingAmount))
-                    }}
-                  </span>
-                </p>
-                <p v-else class="text-amber-700">
-                  {{
-                    t("specialPriceApply") ||
-                    "Special pricing applies to this date"
-                  }}
-                </p>
+                    {{ line.detail }}
+                  </p>
+                </div>
               </div>
             </section>
 
@@ -4599,21 +5577,34 @@ watch(
               class="space-y-4 transition-opacity"
               :class="{ 'pointer-events-none opacity-40': !selectedDate }"
             >
-              <div class="flex items-center justify-between">
-                <h2 class="bk-title text-sm">
-                  {{ t("selectTime") }}
-                </h2>
-                <span v-if="selectedDate" class="text-xs text-[var(--bk-muted)]">
-                  {{
-                    isMultipleSlotEnabled
-                      ? selectedSlots.length > 0
-                        ? `${selectedSlots.length} ${t("slotsSelected") || "slot dipilih"}`
-                        : t("selectSlots") || t("selectOneSlot")
-                      : selectedSlot
-                        ? t("oneSlotSelected")
-                        : t("selectOneSlot")
-                  }}
-                </span>
+              <div class="space-y-1">
+                <div class="flex items-center justify-between gap-3">
+                  <h2 class="bk-title text-sm">
+                    {{ t("selectTime") }}
+                  </h2>
+                  <span
+                    v-if="selectedDate"
+                    class="text-xs text-[var(--bk-muted)]"
+                  >
+                    {{
+                      isContinuousPackage && selectedChain?.chain?.length
+                        ? `${selectedChain.chain.length} ${t("slotsSelected") || "slot dipilih"}`
+                        : isMultipleSlotEnabled
+                          ? selectedSlots.length > 0
+                            ? `${selectedSlots.length} ${t("slotsSelected") || "slot dipilih"}`
+                            : t("selectSlots") || t("selectOneSlot")
+                          : selectedSlot
+                            ? t("oneSlotSelected")
+                            : t("selectOneSlot")
+                    }}
+                  </span>
+                </div>
+                <p
+                  v-if="isContinuousPackage"
+                  class="text-xs leading-relaxed text-neutral-500"
+                >
+                  {{ t("packageContinuousTimingHint") }}
+                </p>
               </div>
 
               <div v-if="loadingSlots" class="flex justify-center py-8">
@@ -4621,40 +5612,62 @@ watch(
               </div>
 
               <div
-                v-else-if="timeSlots.length > 0"
-                class="grid grid-cols-2 gap-2.5 sm:grid-cols-3"
+                v-else-if="timingSlotSections.length > 0"
+                class="space-y-4"
               >
-                <button
-                  v-for="slot in timeSlots"
-                  :key="slot.id"
-                  type="button"
-                  :disabled="!slot.available"
-                  :aria-pressed="
-                    isMultipleSlotEnabled
-                      ? selectedSlots.some((s) => s.id === slot.id)
-                      : selectedSlot?.id === slot.id
-                  "
-                  class="bk-slot-chip"
-                  :class="
-                    !slot.available
-                      ? 'bk-slot-chip--disabled'
-                      : (
-                            isMultipleSlotEnabled
-                              ? selectedSlots.some((s) => s.id === slot.id)
-                              : selectedSlot?.id === slot.id
-                          )
-                        ? 'bk-slot-chip--selected'
-                        : 'bk-slot-chip--idle'
-                  "
-                  @click="selectSlot(slot)"
+                <div
+                  v-for="section in timingSlotSections"
+                  :key="section.key"
+                  class="space-y-2"
                 >
-                  <template v-if="isContinuousPackage && slot.chain">
-                    {{ slot.start }}
-                  </template>
-                  <template v-else>
-                    {{ slot.start }} - {{ slot.end }}
-                  </template>
-                </button>
+                  <p class="bk-slot-section-title">{{ section.label }}</p>
+                  <div class="grid grid-cols-3 gap-2 sm:gap-2.5">
+                    <button
+                      v-for="slot in section.slots"
+                      :key="slot.id"
+                      type="button"
+                      :disabled="!slot.available || !!slot.isChainFollowOn"
+                      :title="
+                        slot.isChainFollowOn
+                          ? undefined
+                          : slot.available
+                            ? undefined
+                            : t('slotUnavailableHint')
+                      "
+                      :aria-label="
+                        slot.available || slot.isChainFollowOn
+                          ? undefined
+                          : `${slot.start}${slot.end ? ` - ${slot.end}` : ''}: ${t('slotUnavailableHint')}`
+                      "
+                      :aria-pressed="isTimingOptionSelected(slot)"
+                      class="bk-slot-chip"
+                      :class="
+                        isTimingOptionSelected(slot)
+                          ? 'bk-slot-chip--selected'
+                          : !slot.available && !slot.isChainFollowOn
+                            ? 'bk-slot-chip--disabled'
+                            : 'bk-slot-chip--idle'
+                      "
+                      @click="selectSlot(slot)"
+                    >
+                      <template v-if="slot.isChainFollowOn && !slotChipDurationLabel(slot)">
+                        <span>{{ slot.start }}</span>
+                        <span v-if="slot.end" class="bk-slot-chip-sub">
+                          {{ slot.end }}
+                        </span>
+                      </template>
+                      <template v-else>
+                        <span>{{ slot.start }}</span>
+                        <span
+                          v-if="slotChipDurationLabel(slot)"
+                          class="bk-slot-chip-sub"
+                        >
+                          {{ slotChipDurationLabel(slot) }}
+                        </span>
+                      </template>
+                    </button>
+                  </div>
+                </div>
               </div>
 
               <p
@@ -4674,29 +5687,27 @@ watch(
                   selectedChain &&
                   selectedChain.chain?.length
                 "
-                class="rounded-[var(--bk-radius)] border border-[var(--bk-line)] bg-[var(--bk-surface)]/40 p-3"
+                class="space-y-2 rounded-[var(--bk-radius)] border border-[var(--bk-line)] bg-[var(--bk-surface)]/40 p-3"
               >
                 <p class="text-xs font-semibold text-[var(--bk-text)]">
                   {{ t("packageChainPreview") }}
                 </p>
-                <ul class="mt-2 space-y-1.5">
-                  <li
-                    v-for="seg in selectedChain.chain"
-                    :key="`${seg.themeId}-${seg.sequence}`"
-                    class="flex items-center justify-between gap-3 text-xs text-[var(--bk-muted)]"
-                  >
-                    <span class="min-w-0 truncate font-medium text-[var(--bk-text)]">
-                      {{ seg.sequence }}.
-                      {{
-                        packageThemes.find((t) => t.themeId === seg.themeId)
-                          ?.name || seg.themeId
-                      }}
-                    </span>
-                    <span class="shrink-0 tabular-nums">
-                      {{ seg.startTime }} - {{ seg.endTime }}
-                    </span>
-                  </li>
-                </ul>
+                <p
+                  v-for="seg in selectedChain.chain"
+                  :key="`${seg.themeId}-${seg.sequence}`"
+                  class="text-xs text-[var(--bk-muted)]"
+                >
+                  <span class="font-medium text-[var(--bk-text)]">
+                    {{ seg.sequence }}.
+                    {{
+                      packageThemes.find((t) => t.themeId === seg.themeId)
+                        ?.name || seg.themeId
+                    }}
+                  </span>
+                  :
+                  {{ formatTimeForDisplay(seg.startTime) }} -
+                  {{ formatTimeForDisplay(seg.endTime) }}
+                </p>
               </div>
 
               <p
@@ -4712,29 +5723,147 @@ watch(
           </div>
 
           <!-- Step 3: Pax & Addons -->
-          <div v-else-if="currentStep === 3" :key="3" class="space-y-8">
-            <p class="text-sm text-gray-500">
-              {{ t("paxAndAddonsDescription") }}
-            </p>
+          <div
+            v-else-if="currentStep === 3"
+            :key="isPackageMode ? `3-${currentSequenceIndex}` : 3"
+            class="space-y-6"
+          >
+            <div
+              v-if="isPackageMode && currentPackageTheme"
+              class="bk-package-set-indicator"
+            >
+              <p class="bk-package-set-badge">
+                {{
+                  t("packageSetOf")
+                    .replace("{n}", String(currentPackageTheme.sequence))
+                    .replace("{m}", String(packageThemes.length))
+                }}
+              </p>
+              <h2 class="bk-package-set-title">
+                {{
+                  selectedTheme?.name ||
+                  currentPackageTheme.name ||
+                  t("packages")
+                }}
+              </h2>
+              <p class="bk-package-set-hint">
+                {{ t("packageSetPaxHint") }}
+              </p>
+            </div>
 
             <div
               v-if="
                 isContinuousPackage &&
-                (confirmedSlot || selectedSlot) &&
+                selectedChain?.chain?.length &&
                 selectedDate
               "
-              class="flex items-start gap-2 rounded-lg border border-[var(--bk-line)] bg-[var(--bk-surface)]/40 px-3 py-2.5 text-sm text-[var(--bk-text)]"
+              class="bk-locked-schedule"
             >
-              <Clock class="mt-0.5 h-4 w-4 shrink-0 text-[var(--bk-muted)]" />
-              <div class="min-w-0">
-                <p class="text-xs font-medium text-[var(--bk-muted)]">
-                  {{ t("packageTimeLocked") }}
-                </p>
-                <p class="mt-0.5 font-medium tabular-nums">
-                  {{ selectedDate }} ·
-                  {{ (confirmedSlot || selectedSlot)?.start }} -
-                  {{ (confirmedSlot || selectedSlot)?.end }}
-                </p>
+              <p class="bk-locked-schedule-title">
+                <Clock class="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+                {{ t("packageTimeLocked") }}
+              </p>
+              <div class="bk-locked-schedule-rows">
+                <template
+                  v-for="(seg, segIdx) in selectedChain.chain"
+                  :key="`locked-${seg.themeId}-${seg.sequence}`"
+                >
+                  <p
+                    v-if="
+                      segIdx > 0 &&
+                      chainSegmentGapMinutes(
+                        selectedChain.chain[segIdx - 1]!,
+                        seg,
+                      ) > 0
+                    "
+                    class="bk-locked-schedule-break"
+                  >
+                    {{
+                      t("packageChainBreak").replace(
+                        "{n}",
+                        String(
+                          chainSegmentGapMinutes(
+                            selectedChain.chain[segIdx - 1]!,
+                            seg,
+                          ),
+                        ),
+                      )
+                    }}
+                  </p>
+                  <component
+                    :is="
+                      canEditPackageSet(seg.sequence) &&
+                      seg.sequence !== currentPackageTheme?.sequence
+                        ? 'button'
+                        : 'div'
+                    "
+                    :type="
+                      canEditPackageSet(seg.sequence) &&
+                      seg.sequence !== currentPackageTheme?.sequence
+                        ? 'button'
+                        : undefined
+                    "
+                    class="bk-locked-schedule-row"
+                    :class="[
+                      seg.sequence === currentPackageTheme?.sequence
+                        ? 'bk-locked-schedule-row--current'
+                        : seg.sequence < (currentPackageTheme?.sequence || 0)
+                          ? 'bk-locked-schedule-row--done'
+                          : 'bk-locked-schedule-row--upcoming',
+                      canEditPackageSet(seg.sequence) &&
+                      seg.sequence !== currentPackageTheme?.sequence
+                        ? 'bk-locked-schedule-row--editable'
+                        : '',
+                    ]"
+                    @click="
+                      canEditPackageSet(seg.sequence) &&
+                      seg.sequence !== currentPackageTheme?.sequence
+                        ? editPackageSession(seg.sequence)
+                        : undefined
+                    "
+                  >
+                    <p class="bk-locked-schedule-name">
+                      {{ seg.sequence }}.
+                      {{
+                        packageThemes.find((th) => th.themeId === seg.themeId)
+                          ?.name || seg.themeId
+                      }}
+                    </p>
+                    <div class="flex shrink-0 items-center gap-2">
+                      <span
+                        v-if="seg.sequence === currentPackageTheme?.sequence"
+                        class="bk-locked-schedule-status bk-locked-schedule-status--now"
+                      >
+                        {{ t("packageSetNow") }}
+                      </span>
+                      <span
+                        v-else-if="canEditPackageSet(seg.sequence)"
+                        class="bk-locked-schedule-status bk-locked-schedule-status--done"
+                      >
+                        {{ t("editDetails") }}
+                      </span>
+                      <span
+                        v-else-if="
+                          seg.sequence < (currentPackageTheme?.sequence || 0)
+                        "
+                        class="bk-locked-schedule-status bk-locked-schedule-status--done"
+                      >
+                        {{ t("packageSetDone") }}
+                      </span>
+                      <Pencil
+                        v-if="
+                          canEditPackageSet(seg.sequence) &&
+                          seg.sequence !== currentPackageTheme?.sequence
+                        "
+                        class="h-3.5 w-3.5 text-neutral-400"
+                      />
+                      <p class="bk-locked-schedule-time">
+                        {{ formatTimeForDisplay(seg.startTime) }} -
+                        {{ formatTimeForDisplay(seg.endTime) }}
+                      </p>
+                    </div>
+                  </component>
+                </template>
               </div>
             </div>
 
@@ -4751,53 +5880,70 @@ watch(
             </div>
 
             <!-- Pax -->
-            <section class="border-y border-gray-100">
-              <div class="flex items-center justify-between gap-4 py-4">
-                <div>
-                  <h2 class="text-base font-medium text-gray-900">
+            <section class="bk-pax-card">
+              <div class="bk-pax-card-body">
+                <div class="min-w-0">
+                  <h2 class="text-base font-semibold text-neutral-900">
                     {{ t("paxCount") }}
                   </h2>
-                  <p class="text-sm text-gray-500">
-                    {{ t("totalPaxPresent") }}
+                  <p class="mt-0.5 text-sm text-neutral-500">
+                    {{ t("paxAndAddonsDescription") }}
+                  </p>
+                  <p
+                    v-if="selectedTheme?.base_pax"
+                    class="mt-1 text-xs font-medium text-neutral-400"
+                  >
+                    {{
+                      t("paxIncludedUpTo").replace(
+                        "{n}",
+                        String(selectedTheme.base_pax),
+                      )
+                    }}
+                    <template
+                      v-if="
+                        selectedTheme.extra_pax_price > 0 &&
+                        !selectedTheme.strict_max_people
+                      "
+                    >
+                      · +RM{{
+                        formatPriceWhole(selectedTheme.extra_pax_price)
+                      }}/{{ t("extraPaxLabel").toLowerCase() }}
+                    </template>
                   </p>
                 </div>
 
-                <div class="flex items-center gap-3">
+                <div class="bk-stepper-pill shrink-0">
                   <button
                     type="button"
-                    class="flex h-9 w-9 items-center justify-center rounded-full border border-gray-200 text-gray-700 transition-colors hover:border-gray-400 disabled:opacity-30"
                     :disabled="paxCount <= 1"
                     :aria-label="`${t('paxCount')} -1`"
                     @click="paxCount > 1 ? paxCount-- : null"
                   >
-                    <Minus class="h-4 w-4" />
+                    <Minus class="h-3.5 w-3.5" />
                   </button>
-                  <span class="w-6 text-center text-lg font-medium tabular-nums">
-                    {{ paxCount }}
-                  </span>
+                  <span class="bk-stepper-pill-value">{{ paxCount }}</span>
                   <button
                     type="button"
-                    class="flex h-9 w-9 items-center justify-center rounded-full border border-gray-200 text-gray-700 transition-colors hover:border-gray-400 disabled:opacity-30"
                     :disabled="paxCount >= maxPax"
                     :aria-label="`${t('paxCount')} +1`"
                     @click="paxCount < maxPax ? paxCount++ : null"
                   >
-                    <Plus class="h-4 w-4" />
+                    <Plus class="h-3.5 w-3.5" />
                   </button>
                 </div>
               </div>
 
               <div
                 v-if="extraPaxCost > 0"
-                class="flex items-center justify-between border-t border-gray-100 py-3 text-sm"
+                class="bk-pax-card-foot"
               >
-                <span class="text-gray-500">
+                <span class="text-neutral-500">
                   {{ paxCount - (selectedTheme!.base_pax || 0) }}
                   {{ t("extraPaxLabel") }} · RM{{
                     formatPriceWhole(selectedTheme.extra_pax_price)
                   }}/pax
                 </span>
-                <span class="font-medium tabular-nums text-gray-900">
+                <span class="font-semibold tabular-nums text-neutral-900">
                   +RM{{ formatPriceWhole(extraPaxCost) }}
                 </span>
               </div>
@@ -4874,19 +6020,22 @@ watch(
 
               <ul
                 v-else
-                class="divide-y divide-gray-100 border-y border-gray-100"
+                class="bk-addon-list"
               >
                 <li
                   v-for="addon in studioStore.addons"
                   :key="addon.id"
-                  class="flex items-center gap-4 py-4"
+                  class="bk-addon-card"
+                  :class="{
+                    'bk-addon-card--selected': !!selectedAddons[addon.id],
+                  }"
                 >
                   <button
                     type="button"
-                    class="h-14 w-14 shrink-0 overflow-hidden rounded-lg bg-gray-100"
+                    class="bk-addon-media"
                     :class="addon.image ? 'cursor-zoom-in' : 'cursor-default'"
                     :aria-label="addon.name"
-                    @click.stop="openAddonImage(addon)"
+                    @click.stop="addon.image ? openAddonImage(addon) : null"
                   >
                     <img
                       v-if="addon.image"
@@ -4894,31 +6043,50 @@ watch(
                       :alt="addon.name"
                       class="h-full w-full object-cover"
                     />
+                    <img
+                      v-else-if="studioLogoUrl"
+                      :src="studioLogoUrl"
+                      :alt="addon.name"
+                      class="bk-addon-media-logo"
+                    />
                     <span
                       v-else
-                      class="flex h-full w-full items-center justify-center text-gray-300"
+                      class="flex h-full w-full items-center justify-center text-neutral-300"
                     >
                       <ImageIcon class="h-5 w-5" />
                     </span>
                   </button>
 
                   <div class="min-w-0 flex-1">
-                    <p class="text-sm font-medium text-gray-900">
+                    <p class="bk-addon-title">
                       {{ addon.name }}
                     </p>
                     <p
                       v-if="addon.description"
-                      class="mt-0.5 cursor-pointer text-xs text-gray-500"
-                      :class="expandedAddonDesc[addon.id] ? '' : 'line-clamp-1'"
-                      @click="
-                        expandedAddonDesc[addon.id] =
-                          !expandedAddonDesc[addon.id]
-                      "
+                      class="bk-addon-desc"
                     >
                       {{ addon.description }}
                     </p>
-                    <p class="mt-1 text-sm tabular-nums text-gray-900">
-                      RM{{ formatPriceWhole(addon.price) }}
+                    <p class="bk-addon-price">
+                      <template
+                        v-if="
+                          selectedAddons[addon.id] > 1 &&
+                          addon.addon_type === 'quantity'
+                        "
+                      >
+                        <span class="bk-addon-price-meta">
+                          RM{{ formatPriceWhole(addon.price) }} ×
+                          {{ selectedAddons[addon.id] }} =
+                        </span>
+                        RM{{
+                          formatPriceWhole(
+                            addon.price * selectedAddons[addon.id],
+                          )
+                        }}
+                      </template>
+                      <template v-else>
+                        RM{{ formatPriceWhole(addon.price) }}
+                      </template>
                     </p>
                   </div>
 
@@ -4926,7 +6094,7 @@ watch(
                     <button
                       v-if="!selectedAddons[addon.id]"
                       type="button"
-                      class="flex h-9 items-center gap-1 rounded-full border border-gray-200 px-3 text-sm text-gray-900 transition-colors hover:border-gray-400"
+                      class="flex h-9 items-center gap-1 rounded-full border border-[#e5e0d5] px-3 text-sm font-medium text-neutral-900 transition-colors hover:border-neutral-400"
                       @click="selectedAddons[addon.id] = 1"
                     >
                       <Plus class="h-3.5 w-3.5" /> {{ t("add") }}
@@ -4935,7 +6103,7 @@ watch(
                     <button
                       v-else-if="addon.addon_type === 'single'"
                       type="button"
-                      class="flex h-9 items-center gap-1 rounded-full bg-gray-900 px-3 text-sm text-white"
+                      class="flex h-9 items-center gap-1 rounded-full bg-neutral-900 px-3 text-sm font-medium text-white"
                       @click="delete selectedAddons[addon.id]"
                     >
                       <Check class="h-3.5 w-3.5" /> {{ t("added") }}
@@ -4943,11 +6111,10 @@ watch(
 
                     <div
                       v-else
-                      class="flex items-center gap-2 rounded-full border border-gray-200 px-1"
+                      class="bk-stepper-pill"
                     >
                       <button
                         type="button"
-                        class="flex h-8 w-8 items-center justify-center rounded-full text-gray-700 hover:bg-gray-100"
                         @click="
                           selectedAddons[addon.id] > 0
                             ? selectedAddons[addon.id]--
@@ -4958,12 +6125,11 @@ watch(
                       >
                         <Minus class="h-3.5 w-3.5" />
                       </button>
-                      <span class="w-4 text-center text-sm font-medium tabular-nums">
+                      <span class="bk-stepper-pill-value">
                         {{ selectedAddons[addon.id] }}
                       </span>
                       <button
                         type="button"
-                        class="flex h-8 w-8 items-center justify-center rounded-full text-gray-700 hover:bg-gray-100 disabled:opacity-30"
                         :disabled="
                           !!addon.max_quantity &&
                           addon.max_quantity > 0 &&
@@ -4978,6 +6144,38 @@ watch(
                 </li>
               </ul>
             </section>
+
+            <label
+              v-if="isPackageMode && !isLastPackageTheme"
+              class="bk-terms-agree"
+            >
+              <input
+                v-model="applySameDetailsToRemainingSets"
+                type="checkbox"
+                class="peer sr-only"
+              />
+              <span
+                class="mt-0.5 flex h-5 w-5 shrink-0 items-center justify-center rounded-md border transition-colors peer-focus-visible:ring-2 peer-focus-visible:ring-gray-900 peer-focus-visible:ring-offset-2"
+                :class="
+                  applySameDetailsToRemainingSets
+                    ? 'border-gray-900 bg-gray-900'
+                    : 'border-gray-300 bg-white'
+                "
+              >
+                <Check
+                  v-if="applySameDetailsToRemainingSets"
+                  class="h-3.5 w-3.5 text-white"
+                />
+              </span>
+              <span class="min-w-0">
+                <span class="text-sm font-medium text-gray-900">
+                  {{ t("packageApplySameDetails") }}
+                </span>
+                <span class="mt-0.5 block text-sm text-gray-500">
+                  {{ t("packageApplySameDetailsHint") }}
+                </span>
+              </span>
+            </label>
           </div>
 
           <!-- Step 4: Conditional - Cart Review (Cart Mode) or Customer Information (Single Mode) -->
@@ -5019,139 +6217,214 @@ watch(
               class="bk-theme-list"
             >
               <li
-                v-for="(item, index) in cart"
-                :key="item.id"
+                v-for="group in cartDisplayGroups"
+                :key="group.key"
                 class="rounded-[var(--bk-radius-sm)] border border-[var(--bk-border)] bg-[var(--bk-card)] px-3 py-3 sm:px-4"
               >
-                <div class="bk-session-row !py-0">
-                  <div class="bk-session-thumb">
-                    <img
-                      v-if="item.theme.images?.[0]"
-                      :src="item.theme.images[0]"
-                      :alt="item.theme.name"
-                      class="h-full w-full object-cover"
-                    />
-                    <div
-                      v-else
-                      class="flex h-full w-full items-center justify-center text-[var(--bk-faint)]"
-                    >
-                      <ImageIcon class="h-4 w-4" />
+                <!-- Package group -->
+                <template v-if="group.type === 'package'">
+                  <div class="bk-session-row !py-0">
+                    <div class="bk-session-thumb">
+                      <img
+                        v-if="group.cover"
+                        :src="group.cover"
+                        :alt="group.name"
+                        class="h-full w-full object-cover"
+                      />
+                      <div
+                        v-else
+                        class="flex h-full w-full items-center justify-center text-[var(--bk-faint)]"
+                      >
+                        <ImageIcon class="h-4 w-4" />
+                      </div>
+                    </div>
+                    <div class="min-w-0 flex-1">
+                      <p
+                        class="text-[11px] font-medium uppercase tracking-wide text-[var(--bk-muted)]"
+                      >
+                        {{ t("packages") }}
+                      </p>
+                      <p class="text-[15px] font-semibold text-[var(--bk-text)] sm:text-base">
+                        {{ group.name }}
+                      </p>
+                      <p class="mt-0.5 text-sm font-medium text-[var(--bk-muted)]">
+                        {{ group.items.length }} {{ t("themesInPackage") }}
+                      </p>
+                    </div>
+                    <div class="flex shrink-0 flex-col items-end gap-1">
+                      <p class="text-[15px] font-semibold tabular-nums text-[var(--bk-text)] sm:text-base">
+                        RM{{ formatPriceWhole(group.total) }}
+                      </p>
+                      <button
+                        type="button"
+                        class="flex h-8 w-8 items-center justify-center rounded-full text-[var(--bk-faint)] transition-colors hover:bg-red-50 hover:text-red-600"
+                        :aria-label="`${t('removeFromCart')}: ${group.name}`"
+                        @click="removePackageGroupFromCart(group.bookingGroupId)"
+                      >
+                        <Trash2 class="h-4 w-4" />
+                      </button>
                     </div>
                   </div>
-                  <div class="min-w-0 flex-1">
-                    <p class="text-[15px] font-semibold text-[var(--bk-text)] sm:text-base">
-                      {{ item.theme.name }}
-                    </p>
-                    <p class="mt-0.5 text-sm font-medium text-[var(--bk-muted)]">
-                      {{ formatDate(item.date) }}
-                    </p>
-                    <p class="mt-0.5 text-sm font-semibold tabular-nums text-[var(--bk-text)]">
-                      {{ item.slot.start }} – {{ item.slot.end }}
-                    </p>
-                  </div>
-                  <div class="flex shrink-0 flex-col items-end gap-1">
-                    <p class="text-[15px] font-semibold tabular-nums text-[var(--bk-text)] sm:text-base">
-                      RM{{ formatPriceWhole(item.total) }}
-                    </p>
-                    <button
-                      type="button"
-                      class="flex h-8 w-8 items-center justify-center rounded-full text-[var(--bk-faint)] transition-colors hover:bg-red-50 hover:text-red-600"
-                      :aria-label="`${t('removeFromCart')}: ${item.theme.name}`"
-                      @click="removeCartItem(index)"
+
+                  <ul class="mt-3 space-y-2 border-t border-[var(--bk-border)] pt-3">
+                    <li
+                      v-for="item in group.items"
+                      :key="item.id"
+                      class="rounded-[var(--bk-radius-sm)] bg-[var(--bk-surface)]/50 px-2.5 py-2"
                     >
-                      <Trash2 class="h-4 w-4" />
-                    </button>
+                      <div class="flex items-start justify-between gap-2">
+                        <div class="min-w-0">
+                          <p class="truncate text-sm font-semibold text-[var(--bk-text)]">
+                            <span class="text-[var(--bk-muted)]"
+                              >{{ item.packageSequence }}.
+                            </span>
+                            {{ item.theme.name }}
+                          </p>
+                          <p class="mt-0.5 text-xs font-medium text-[var(--bk-muted)]">
+                            {{ formatDate(item.date) }}
+                          </p>
+                          <p class="text-xs font-semibold tabular-nums text-[var(--bk-text)]">
+                            {{ item.slot.start }} – {{ item.slot.end }}
+                          </p>
+                        </div>
+                      </div>
+                    </li>
+                  </ul>
+                </template>
+
+                <!-- Single theme session -->
+                <template v-else>
+                  <div class="bk-session-row !py-0">
+                    <div class="bk-session-thumb">
+                      <img
+                        v-if="group.item.theme.images?.[0]"
+                        :src="group.item.theme.images[0]"
+                        :alt="group.item.theme.name"
+                        class="h-full w-full object-cover"
+                      />
+                      <div
+                        v-else
+                        class="flex h-full w-full items-center justify-center text-[var(--bk-faint)]"
+                      >
+                        <ImageIcon class="h-4 w-4" />
+                      </div>
+                    </div>
+                    <div class="min-w-0 flex-1">
+                      <p class="text-[15px] font-semibold text-[var(--bk-text)] sm:text-base">
+                        {{ group.item.theme.name }}
+                      </p>
+                      <p class="mt-0.5 text-sm font-medium text-[var(--bk-muted)]">
+                        {{ formatDate(group.item.date) }}
+                      </p>
+                      <p class="mt-0.5 text-sm font-semibold tabular-nums text-[var(--bk-text)]">
+                        {{ group.item.slot.start }} – {{ group.item.slot.end }}
+                      </p>
+                    </div>
+                    <div class="flex shrink-0 flex-col items-end gap-1">
+                      <p class="text-[15px] font-semibold tabular-nums text-[var(--bk-text)] sm:text-base">
+                        RM{{ formatPriceWhole(group.item.total) }}
+                      </p>
+                      <button
+                        type="button"
+                        class="flex h-8 w-8 items-center justify-center rounded-full text-[var(--bk-faint)] transition-colors hover:bg-red-50 hover:text-red-600"
+                        :aria-label="`${t('removeFromCart')}: ${group.item.theme.name}`"
+                        @click="removeCartItem(group.index)"
+                      >
+                        <Trash2 class="h-4 w-4" />
+                      </button>
+                    </div>
                   </div>
-                </div>
 
-                <button
-                  type="button"
-                  class="mt-3 flex items-center gap-1 text-sm font-medium text-[var(--bk-muted)] transition-colors hover:text-[var(--bk-text)]"
-                  :aria-expanded="expandedCartItems.has(item.id)"
-                  @click="toggleCartItemExpansion(item.id)"
-                >
-                  {{
-                    expandedCartItems.has(item.id)
-                      ? t("hideDetails")
-                      : t("viewBreakdown")
-                  }}
-                  <ChevronDown
-                    class="h-4 w-4 transition-transform"
-                    :class="expandedCartItems.has(item.id) ? 'rotate-180' : ''"
-                  />
-                </button>
-
-                <dl
-                  v-if="expandedCartItems.has(item.id)"
-                  class="bk-breakdown"
-                >
-                  <div class="flex justify-between gap-4">
-                    <dt>{{ t("setPrice") }} ({{ item.theme.base_pax }} {{ t("pax") }})</dt>
-                    <dd class="font-semibold tabular-nums text-[var(--bk-text)]">
-                      RM{{ formatPriceWhole(item.theme.base_price) }}
-                    </dd>
-                  </div>
-
-                  <div
-                    v-if="item.specialPricing"
-                    class="flex justify-between gap-4"
+                  <button
+                    type="button"
+                    class="mt-3 flex items-center gap-1 text-sm font-medium text-[var(--bk-muted)] transition-colors hover:text-[var(--bk-text)]"
+                    :aria-expanded="expandedCartItems.has(group.item.id)"
+                    @click="toggleCartItemExpansion(group.item.id)"
                   >
-                    <dt class="text-amber-800">{{ item.specialPricing.message }}</dt>
-                    <dd
-                      class="font-semibold tabular-nums"
+                    {{
+                      expandedCartItems.has(group.item.id)
+                        ? t("hideDetails")
+                        : t("viewBreakdown")
+                    }}
+                    <ChevronDown
+                      class="h-4 w-4 transition-transform"
                       :class="
-                        item.specialPricing.amount > 0
-                          ? 'text-amber-800'
-                          : 'text-green-700'
+                        expandedCartItems.has(group.item.id) ? 'rotate-180' : ''
                       "
-                    >
-                      {{ item.specialPricing.amount > 0 ? "+" : "" }}RM{{
-                        formatPriceWhole(item.specialPricing.amount)
-                      }}
-                    </dd>
-                  </div>
+                    />
+                  </button>
 
-                  <div
-                    v-if="Math.max(0, item.pax - (item.theme.base_pax || 0)) > 0"
-                    class="flex justify-between gap-4"
+                  <dl
+                    v-if="expandedCartItems.has(group.item.id)"
+                    class="bk-breakdown"
                   >
-                    <dt>
-                      {{ t("extraPaxLabel") }} ×{{
-                        Math.max(0, item.pax - (item.theme.base_pax || 0))
-                      }}
-                    </dt>
-                    <dd class="font-semibold tabular-nums text-[var(--bk-text)]">
-                      +RM{{
-                        formatPriceWhole(
-                          Math.max(0, item.pax - (item.theme.base_pax || 0)) *
-                            item.theme.extra_pax_price,
-                        )
-                      }}
-                    </dd>
-                  </div>
+                    <div class="flex justify-between gap-4">
+                      <dt>
+                        {{ t("setPrice") }} ({{ group.item.theme.base_pax }}
+                        {{ t("pax") }})
+                      </dt>
+                      <dd class="font-semibold tabular-nums text-[var(--bk-text)]">
+                        RM{{ formatPriceWhole(group.item.theme.base_price) }}
+                      </dd>
+                    </div>
 
-                  <template v-for="(qty, id) in item.addons" :key="id">
                     <div
                       v-if="
-                        qty > 0 && studioStore.addons.find((a) => a.id === id)
+                        Math.max(
+                          0,
+                          group.item.pax - (group.item.theme.base_pax || 0),
+                        ) > 0
                       "
                       class="flex justify-between gap-4"
                     >
-                      <dt class="truncate">
-                        {{ studioStore.addons.find((a) => a.id === id).name }}
-                        ×{{ qty }}
+                      <dt>
+                        {{ t("extraPaxLabel") }} ×{{
+                          Math.max(
+                            0,
+                            group.item.pax - (group.item.theme.base_pax || 0),
+                          )
+                        }}
                       </dt>
                       <dd class="font-semibold tabular-nums text-[var(--bk-text)]">
                         +RM{{
                           formatPriceWhole(
-                            (studioStore.addons.find((a) => a.id === id)
-                              .price || 0) * qty,
+                            Math.max(
+                              0,
+                              group.item.pax - (group.item.theme.base_pax || 0),
+                            ) * group.item.theme.extra_pax_price,
                           )
                         }}
                       </dd>
                     </div>
-                  </template>
-                </dl>
+
+                    <template
+                      v-for="(qty, id) in group.item.addons"
+                      :key="id"
+                    >
+                      <div
+                        v-if="
+                          qty > 0 && studioStore.addons.find((a) => a.id === id)
+                        "
+                        class="flex justify-between gap-4"
+                      >
+                        <dt class="truncate">
+                          {{
+                            studioStore.addons.find((a) => a.id === id)?.name
+                          }}
+                          ×{{ qty }}
+                        </dt>
+                        <dd class="font-semibold tabular-nums text-[var(--bk-text)]">
+                          +RM{{
+                            formatPriceWhole(
+                              (studioStore.addons.find((a) => a.id === id)
+                                ?.price || 0) * qty,
+                            )
+                          }}
+                        </dd>
+                      </div>
+                    </template>
+                  </dl>
+                </template>
               </li>
             </ul>
 
@@ -5175,6 +6448,43 @@ watch(
               {{ t("fillDetailsNote") }}
             </p>
 
+            <div
+              v-if="isPackageMode && packageSummarySessions.length > 0"
+              class="bk-summary-card space-y-2"
+            >
+              <p class="bk-summary-card-label">
+                {{ t("bookingDetails") }}
+              </p>
+              <button
+                v-for="session in packageSummarySessions"
+                :key="`cust-pkg-${session.sequence}`"
+                type="button"
+                class="flex w-full items-center justify-between gap-3 rounded-xl border border-[#E5E0D5] bg-white px-3 py-2.5 text-left transition-colors hover:border-neutral-900"
+                @click="editPackageSession(session.sequence)"
+              >
+                <span class="min-w-0">
+                  <span class="block text-sm font-semibold text-neutral-900">
+                    {{ session.sequence }}. {{ session.theme.name }}
+                  </span>
+                  <span class="mt-0.5 block text-xs text-neutral-500">
+                    {{ session.pax }} {{ t("pax") }}
+                    <template
+                      v-if="sessionAddonLines(session).length > 0"
+                    >
+                      · {{ sessionAddonLines(session).length }}
+                      {{ t("addOns") }}
+                    </template>
+                  </span>
+                </span>
+                <span
+                  class="flex shrink-0 items-center gap-1 text-xs font-medium text-neutral-500"
+                >
+                  {{ t("editDetails") }}
+                  <Pencil class="h-3.5 w-3.5" />
+                </span>
+              </button>
+            </div>
+
             <div class="space-y-5">
               <div class="space-y-1.5">
                 <label for="name" class="bk-label">
@@ -5184,15 +6494,15 @@ watch(
                   id="name"
                   v-model="customerInfo.name"
                   type="text"
-                  required
                   autocomplete="name"
                   class="bk-input"
-                  :class="{ 'bk-input--error': formErrors.name }"
+                  :class="{ 'bk-input--error': showFieldError('name') }"
                   :placeholder="t('enterFullName')"
-                  @blur="validateName"
+                  @blur="onNameBlur"
                   @input="formErrors.name = ''"
                 />
-                <p v-if="formErrors.name" class="text-xs text-red-600">
+                <p v-if="showFieldError('name')" class="bk-field-error">
+                  <AlertCircle class="h-3.5 w-3.5 shrink-0" />
                   {{ formErrors.name }}
                 </p>
               </div>
@@ -5242,16 +6552,16 @@ watch(
                     id="phone"
                     v-model="localPhone"
                     type="tel"
-                    required
                     autocomplete="tel-national"
                     class="bk-input bk-input--flex"
-                    :class="{ 'bk-input--error': formErrors.phone }"
+                    :class="{ 'bk-input--error': showFieldError('phone') }"
                     :placeholder="t('enterPhone')"
-                    @blur="validatePhone"
-                    @input="formErrors.phone = ''"
+                    @blur="onPhoneBlur"
+                    @input="onLocalPhoneInput"
                   />
                 </div>
-                <p v-if="formErrors.phone" class="text-xs text-red-600">
+                <p v-if="showFieldError('phone')" class="bk-field-error">
+                  <AlertCircle class="h-3.5 w-3.5 shrink-0" />
                   {{ formErrors.phone }}
                 </p>
                 <p v-else class="bk-hint">
@@ -5267,15 +6577,15 @@ watch(
                   id="email"
                   v-model="customerInfo.email"
                   type="email"
-                  required
                   autocomplete="email"
                   class="bk-input"
-                  :class="{ 'bk-input--error': formErrors.email }"
+                  :class="{ 'bk-input--error': showFieldError('email') }"
                   :placeholder="t('enterEmail')"
-                  @blur="validateEmail"
+                  @blur="onEmailBlur"
                   @input="formErrors.email = ''"
                 />
-                <p v-if="formErrors.email" class="text-xs text-red-600">
+                <p v-if="showFieldError('email')" class="bk-field-error">
+                  <AlertCircle class="h-3.5 w-3.5 shrink-0" />
                   {{ formErrors.email }}
                 </p>
                 <p v-else class="bk-hint">
@@ -5304,15 +6614,15 @@ watch(
                   id="cart-name"
                   v-model="customerInfo.name"
                   type="text"
-                  required
                   autocomplete="name"
                   class="bk-input"
-                  :class="{ 'bk-input--error': formErrors.name }"
+                  :class="{ 'bk-input--error': showFieldError('name') }"
                   :placeholder="t('enterFullName')"
-                  @blur="validateName"
+                  @blur="onNameBlur"
                   @input="formErrors.name = ''"
                 />
-                <p v-if="formErrors.name" class="text-xs text-red-600">
+                <p v-if="showFieldError('name')" class="bk-field-error">
+                  <AlertCircle class="h-3.5 w-3.5 shrink-0" />
                   {{ formErrors.name }}
                 </p>
               </div>
@@ -5362,16 +6672,16 @@ watch(
                     id="cart-phone"
                     v-model="localPhone"
                     type="tel"
-                    required
                     autocomplete="tel-national"
                     class="bk-input bk-input--flex"
-                    :class="{ 'bk-input--error': formErrors.phone }"
+                    :class="{ 'bk-input--error': showFieldError('phone') }"
                     :placeholder="t('enterPhone')"
-                    @blur="validatePhone"
-                    @input="formErrors.phone = ''"
+                    @blur="onPhoneBlur"
+                    @input="onLocalPhoneInput"
                   />
                 </div>
-                <p v-if="formErrors.phone" class="text-xs text-red-600">
+                <p v-if="showFieldError('phone')" class="bk-field-error">
+                  <AlertCircle class="h-3.5 w-3.5 shrink-0" />
                   {{ formErrors.phone }}
                 </p>
                 <p v-else class="bk-hint">
@@ -5387,15 +6697,15 @@ watch(
                   id="cart-email"
                   v-model="customerInfo.email"
                   type="email"
-                  required
                   autocomplete="email"
                   class="bk-input"
-                  :class="{ 'bk-input--error': formErrors.email }"
+                  :class="{ 'bk-input--error': showFieldError('email') }"
                   :placeholder="t('enterEmail')"
-                  @blur="validateEmail"
+                  @blur="onEmailBlur"
                   @input="formErrors.email = ''"
                 />
-                <p v-if="formErrors.email" class="text-xs text-red-600">
+                <p v-if="showFieldError('email')" class="bk-field-error">
+                  <AlertCircle class="h-3.5 w-3.5 shrink-0" />
                   {{ formErrors.email }}
                 </p>
                 <p v-else class="bk-hint">
@@ -5415,11 +6725,12 @@ watch(
               <Loader2 class="h-6 w-6 animate-spin text-gray-400" />
             </div>
 
-            <div
-              v-else-if="termsContent"
-              class="prose prose-sm max-w-none text-gray-700 prose-headings:font-medium prose-headings:text-gray-900"
-              v-html="sanitize(termsContentHtml)"
-            />
+            <div v-else-if="termsContent" class="bk-terms-scroll">
+              <div
+                class="bk-terms-scroll-body bk-terms-prose"
+                v-html="sanitize(termsContentHtml)"
+              />
+            </div>
 
             <p v-else class="py-10 text-center text-sm text-gray-500">
               {{
@@ -5428,9 +6739,7 @@ watch(
               }}
             </p>
 
-            <label
-              class="flex cursor-pointer select-none items-start gap-3 border-t border-gray-100 pt-5"
-            >
+            <label class="bk-terms-agree">
               <input v-model="termsAccepted" type="checkbox" class="peer sr-only" />
               <span
                 class="mt-0.5 flex h-5 w-5 shrink-0 items-center justify-center rounded-md border transition-colors peer-focus-visible:ring-2 peer-focus-visible:ring-gray-900 peer-focus-visible:ring-offset-2"
@@ -5465,11 +6774,12 @@ watch(
               <Loader2 class="h-6 w-6 animate-spin text-gray-400" />
             </div>
 
-            <div
-              v-else-if="termsContent"
-              class="prose prose-sm max-w-none text-gray-700 prose-headings:font-medium prose-headings:text-gray-900"
-              v-html="sanitize(termsContentHtml)"
-            />
+            <div v-else-if="termsContent" class="bk-terms-scroll">
+              <div
+                class="bk-terms-scroll-body bk-terms-prose"
+                v-html="sanitize(termsContentHtml)"
+              />
+            </div>
 
             <p v-else class="py-10 text-center text-sm text-gray-500">
               {{
@@ -5478,9 +6788,7 @@ watch(
               }}
             </p>
 
-            <label
-              class="flex cursor-pointer select-none items-start gap-3 border-t border-gray-100 pt-5"
-            >
+            <label class="bk-terms-agree">
               <input v-model="termsAccepted" type="checkbox" class="peer sr-only" />
               <span
                 class="mt-0.5 flex h-5 w-5 shrink-0 items-center justify-center rounded-md border transition-colors peer-focus-visible:ring-2 peer-focus-visible:ring-gray-900 peer-focus-visible:ring-offset-2"
@@ -5509,16 +6817,15 @@ watch(
           <!-- Step 7: Summary (Cart Mode) -->
           <div
             v-else-if="currentStep === 7 && isCartModeEnabled"
-            class="space-y-5"
+            class="space-y-4"
           >
             <p class="text-sm font-medium text-[var(--bk-muted)]">
               {{ t("bookingSummaryDescription") }}
             </p>
 
-            <!-- Unified Cart Hold Timer (Subtle Style) -->
             <div
               v-if="unifiedCartHoldExpiresAt && cart.length > 0"
-              class="flex items-center justify-between rounded-[var(--bk-radius-sm)] border border-amber-100/80 bg-amber-50/70 px-3 py-2 text-sm font-medium text-amber-800"
+              class="flex items-center justify-between rounded-xl border border-amber-100/80 bg-amber-50/70 px-3 py-2 text-sm font-medium text-amber-800"
             >
               <div class="flex items-center gap-2">
                 <Clock class="h-3.5 w-3.5" />
@@ -5529,22 +6836,24 @@ watch(
               </div>
             </div>
 
-            <!-- Booking Summary Card -->
-            <div class="bk-summary-panel">
-              <!-- Card Header: Customer Info (Matches Step 6) -->
-              <div class="bk-summary-section flex items-start justify-between gap-3">
+            <!-- Customer Details -->
+            <div class="bk-summary-card">
+              <div class="flex items-start justify-between gap-3">
                 <div class="min-w-0">
-                  <h3 class="bk-title text-base">
+                  <p class="bk-summary-card-label">
+                    {{ t("customerDetails") }}
+                  </p>
+                  <h3 class="bk-title mt-1.5 text-base">
                     {{ customerInfo.name }}
                   </h3>
                   <div
-                    class="mt-1.5 flex flex-col gap-1 text-sm font-medium text-[var(--bk-muted)] sm:flex-row sm:items-center sm:gap-3"
+                    class="mt-1.5 flex flex-col gap-1 text-sm font-medium text-neutral-500 sm:flex-row sm:items-center sm:gap-3"
                   >
                     <div class="flex items-center gap-1.5">
                       <Phone class="h-3.5 w-3.5 shrink-0" />
                       <span class="truncate">{{ customerInfo.phone }}</span>
                     </div>
-                    <div class="hidden h-3 w-px bg-[var(--bk-border-strong)] sm:block" />
+                    <div class="hidden h-3 w-px bg-neutral-200 sm:block" />
                     <div class="flex min-w-0 items-center gap-1.5">
                       <Mail class="h-3.5 w-3.5 shrink-0" />
                       <span class="truncate">{{ customerInfo.email }}</span>
@@ -5552,29 +6861,44 @@ watch(
                   </div>
                 </div>
                 <button
-                  @click="currentStep = 5"
                   type="button"
+                  class="bk-summary-edit"
                   :aria-label="t('customerInformation')"
-                  class="-mr-2 flex h-9 w-9 items-center justify-center rounded-full text-[var(--bk-muted)] transition-colors hover:bg-[var(--bk-surface)] hover:text-[var(--bk-text)]"
+                  @click="currentStep = 5"
+                >
+                  <Pencil class="h-4 w-4" />
+                </button>
+              </div>
+            </div>
+
+            <!-- Booking Details -->
+            <div class="bk-summary-card space-y-4">
+              <div class="flex items-start justify-between gap-3">
+                <p class="bk-summary-card-label">
+                  {{ t("bookingDetails") }}
+                </p>
+                <button
+                  type="button"
+                  class="bk-summary-edit"
+                  :aria-label="t('bookingDetails')"
+                  @click="currentStep = 4"
                 >
                   <Pencil class="h-4 w-4" />
                 </button>
               </div>
 
-              <!-- Cart Items Content -->
-              <div class="bk-summary-section">
-                <div class="space-y-5">
-                  <!-- Iterate over cart items -->
-                  <div
-                    v-for="(item, index) in cart || []"
-                    :key="item.id"
-                    class="bk-session-row !py-0"
-                  >
+              <div
+                v-for="group in cartDisplayGroups"
+                :key="group.key"
+                class="space-y-3"
+              >
+                <template v-if="group.type === 'package'">
+                  <div class="bk-session-row !py-0">
                     <div class="bk-session-thumb">
                       <img
-                        v-if="item.theme.images?.[0]"
-                        :src="item.theme.images[0]"
-                        :alt="item.theme.name"
+                        v-if="group.cover"
+                        :src="group.cover"
+                        :alt="group.name"
                         class="h-full w-full object-cover"
                       />
                       <div
@@ -5585,100 +6909,73 @@ watch(
                       </div>
                     </div>
                     <div class="min-w-0 flex-1">
-                    <!-- Item Header -->
-                    <div class="mb-1 flex items-start justify-between gap-3">
-                      <div class="flex min-w-0 flex-wrap items-center gap-2">
-                        <h4 class="bk-title truncate text-[15px] sm:text-base">
-                          {{ item.theme.name }}
-                        </h4>
-                        <!-- Coupon Applied Badge -->
+                      <div class="flex items-start justify-between gap-3">
+                        <div class="min-w-0">
+                          <p
+                            class="text-[11px] font-medium uppercase tracking-wide text-neutral-500"
+                          >
+                            {{ t("packages") }}
+                          </p>
+                          <h4 class="bk-title truncate text-[15px] sm:text-base">
+                            {{ group.name }}
+                          </h4>
+                          <p class="mt-0.5 text-xs text-neutral-500">
+                            {{ group.items.length }}
+                            {{ t("themesInPackage") }}
+                          </p>
+                        </div>
                         <span
-                          v-if="
-                            validatedCoupon &&
-                            isCartItemEligibleForCoupon(index)
-                          "
-                          class="inline-flex items-center gap-1 rounded bg-green-100 px-1.5 py-0.5 text-[11px] font-semibold text-green-800"
+                          class="shrink-0 text-[15px] font-semibold tabular-nums sm:text-base"
                         >
-                          <Ticket class="h-3 w-3" />
-                          {{ validatedCoupon.code }}
-                        </span>
-                        <!-- Not Eligible Badge (partial apply) -->
-                        <span
-                          v-if="
-                            validatedCoupon &&
-                            !isCartItemEligibleForCoupon(index)
-                          "
-                          class="inline-flex items-center gap-1 rounded bg-[var(--bk-surface)] px-1.5 py-0.5 text-[11px] font-semibold text-[var(--bk-muted)]"
-                        >
-                          <X class="h-3 w-3" />
-                          {{ t("notEligible") }}
+                          RM{{ formatPriceWhole(group.total) }}
                         </span>
                       </div>
-                      <span class="shrink-0 text-[15px] font-semibold tabular-nums text-[var(--bk-text)] sm:text-base">
-                        RM{{ formatPriceWhole(item.theme.base_price) }}
-                      </span>
                     </div>
+                  </div>
 
-                    <!-- Date & Time -->
-                    <div class="space-y-1.5 text-sm font-medium text-[var(--bk-muted)]">
+                  <div
+                    v-for="(item, memberIdx) in group.items"
+                    :key="item.id"
+                    class="rounded-xl border border-[#E5E0D5] px-3 py-3"
+                  >
+                    <div class="flex items-start justify-between gap-3">
+                      <div class="flex min-w-0 items-center gap-2">
+                        <span
+                          class="flex size-5 shrink-0 items-center justify-center rounded-full bg-neutral-100 text-[10px] font-semibold text-neutral-500"
+                        >
+                          {{ item.packageSequence }}
+                        </span>
+                        <h4 class="bk-title truncate text-sm sm:text-[15px]">
+                          {{ item.theme.name }}
+                        </h4>
+                      </div>
+                    </div>
+                    <div class="mt-2 space-y-1.5 text-sm font-medium text-neutral-500">
                       <p>{{ formatDate(item.date) }}</p>
-                      <p class="font-semibold tabular-nums text-[var(--bk-text)]">
-                        {{ item.slot.start }} – {{ item.slot.end }}
+                      <p class="font-semibold tabular-nums text-neutral-900">
+                        {{ item.slot.start }} - {{ item.slot.end }}
                       </p>
                     </div>
-
-                    <!-- Breakdown Details (Extras) -->
                     <div
                       v-if="
                         Math.max(0, item.pax - (item.theme.base_pax || 0)) >
                           0 ||
-                        Object.values(item.addons).some((v) => v > 0) ||
-                        item.specialPricing
+                        Object.values(item.addons).some((v) => v > 0)
                       "
-                      class="mt-4 space-y-2"
+                      class="bk-summary-extras"
                     >
-                      <!-- Special Pricing -->
-                      <!-- Special Pricing -->
-                      <!-- Special Pricing -->
-                      <div
-                        v-if="item.specialPricing"
-                        class="flex justify-between text-sm pl-4 relative"
-                      >
-                        <span class="absolute left-0 text-gray-400">
-                          {{ item.specialPricing.amount > 0 ? "+" : "-" }}
-                        </span>
-                        <span class="text-gray-500">{{
-                          item.specialPricing.message
-                        }}</span>
-                        <span
-                          class="font-medium"
-                          :class="
-                            item.specialPricing.amount > 0
-                              ? 'text-gray-900'
-                              : 'text-green-600'
-                          "
-                        >
-                          {{ item.specialPricing.amount > 0 ? "+" : "-" }}RM{{
-                            formatPriceWhole(
-                              Math.abs(item.specialPricing.amount),
-                            )
-                          }}
-                        </span>
-                      </div>
-
-                      <!-- Extra Pax -->
                       <div
                         v-if="
                           Math.max(0, item.pax - (item.theme.base_pax || 0)) > 0
                         "
-                        class="flex justify-between text-sm pl-4 relative before:content-['+'] before:absolute before:left-0 before:text-gray-400"
+                        class="bk-summary-extra-row"
                       >
-                        <span class="text-gray-500"
-                          >{{ t("extraPaxLabel") }} (x{{
+                        <span class="text-neutral-500">
+                          + {{ t("extraPaxLabel") }} (x{{
                             Math.max(0, item.pax - (item.theme.base_pax || 0))
-                          }})</span
-                        >
-                        <span class="font-medium text-gray-900">
+                          }})
+                        </span>
+                        <span class="font-medium tabular-nums text-neutral-900">
                           +RM{{
                             formatPriceWhole(
                               Math.max(
@@ -5689,23 +6986,23 @@ watch(
                           }}
                         </span>
                       </div>
-
-                      <!-- Addons -->
                       <template v-for="(qty, id) in item.addons" :key="id">
                         <div
                           v-if="
                             qty > 0 &&
                             studioStore.addons.find((a) => a.id === id)
                           "
-                          class="flex justify-between text-sm pl-4 relative before:content-['+'] before:absolute before:left-0 before:text-gray-400"
+                          class="bk-summary-extra-row"
                         >
-                          <span class="text-gray-500">
+                          <span class="text-neutral-500">
+                            +
                             {{
-                              studioStore.addons.find((a) => a.id === id)?.name
+                              studioStore.addons.find((a) => a.id === id)
+                                ?.name
                             }}
                             (x{{ qty }})
                           </span>
-                          <span class="font-medium text-gray-900">
+                          <span class="font-medium tabular-nums text-neutral-900">
                             +RM{{
                               formatPriceWhole(
                                 (studioStore.addons.find((a) => a.id === id)
@@ -5716,491 +7013,60 @@ watch(
                         </div>
                       </template>
                     </div>
-
-                    <!-- Discount Applied to This Item (if eligible) -->
                     <div
                       v-if="
                         validatedCoupon &&
-                        isCartItemEligibleForCoupon(index) &&
-                        getCartItemDiscount(index) > 0
+                        isCartItemEligibleForCoupon(
+                          group.indices[memberIdx]!,
+                        ) &&
+                        getCartItemDiscount(group.indices[memberIdx]!) > 0
                       "
-                      class="mt-3 pt-3 border-t border-green-100 flex justify-between items-center bg-green-50/50 -mx-2 px-2 py-2 rounded-lg"
+                      class="mt-3 flex items-center justify-between rounded-lg border-t border-green-100 bg-green-50/50 px-2 py-2 pt-3"
                     >
                       <span
-                        class="text-xs font-medium text-green-700 flex items-center gap-1"
+                        class="flex items-center gap-1 text-xs font-medium text-green-700"
                       >
-                        <Ticket class="w-3 h-3" />
-                        {{ t("discountApplied") }} ({{ validatedCoupon.code }})
+                        <Ticket class="h-3 w-3" />
+                        {{ t("discountApplied") }} ({{
+                          validatedCoupon.code
+                        }})
                       </span>
-                      <span class="font-medium text-green-600 text-sm"
-                        >-RM{{
-                          formatPriceWhole(getCartItemDiscount(index))
-                        }}</span
-                      >
-                    </div>
-
-                    <!-- Item Total Row -->
-                    <div
-                      class="mt-4 flex items-center justify-between border-t border-[var(--bk-border)] pt-3"
-                    >
-                      <span class="text-sm font-medium text-[var(--bk-muted)]">
-                        {{ t("total") || "Total" }}
-                      </span>
-                      <span class="font-semibold tabular-nums text-[var(--bk-text)]">
-                        RM{{
+                      <span class="text-sm font-medium text-green-600">
+                        -RM{{
                           formatPriceWhole(
-                            item.total - getCartItemDiscount(index),
+                            getCartItemDiscount(group.indices[memberIdx]!),
                           )
                         }}
                       </span>
                     </div>
-                    </div>
                   </div>
-                </div>
-
-                <!-- Separator -->
-                <div class="my-5 border-t border-[var(--bk-border)]" />
-
-                <!-- Coupon Section (Matches Step 6) -->
-                <div>
-                  <div v-if="!validatedCoupon" class="flex gap-2">
-                    <input
-                      type="text"
-                      v-model="couponCode"
-                      :placeholder="t('haveCoupon')"
-                      class="bk-input bk-input--flex"
-                      @keydown.enter.prevent="handleApplyCoupon"
-                    />
-                    <button
-                      @click="handleApplyCoupon"
-                      :disabled="!couponCode.trim() || isValidatingCoupon"
-                      type="button"
-                      class="bk-cta-primary bk-cta-primary--inline !min-w-0 px-5"
-                    >
-                      {{ isValidatingCoupon ? "..." : t("apply") || "Guna" }}
-                    </button>
-                  </div>
-
-                  <p v-if="couponError" class="mt-2 text-xs text-red-600">
-                    {{ couponError }}
-                  </p>
-
-                  <!-- Applied Coupon -->
                   <div
-                    v-if="validatedCoupon"
-                    class="space-y-2 rounded-[var(--bk-radius-sm)] bg-green-50 px-3 py-2.5"
+                    class="flex items-center justify-between border-t border-neutral-100 pt-3"
                   >
-                    <div class="flex items-center justify-between">
-                      <div class="flex items-center gap-2">
-                        <Ticket class="h-4 w-4 text-green-700" />
-                        <span class="font-semibold text-green-800">{{
-                          validatedCoupon.code
-                        }}</span>
-                        <span class="text-green-600 text-sm"
-                          >(-RM{{ formatPriceWhole(discountAmount) }})</span
-                        >
-                      </div>
-                      <button
-                        @click="removeCoupon"
-                        type="button"
-                        :aria-label="validatedCoupon.code"
-                        class="rounded-full p-1 text-green-700 transition-colors hover:bg-green-100"
-                      >
-                        <X class="w-4 h-4" />
-                      </button>
-                    </div>
-                    <!-- Show which items are eligible (partial apply) -->
-                    <div
-                      v-if="
-                        validatedCoupon.eligible_indices &&
-                        validatedCoupon.eligible_indices.length > 0 &&
-                        validatedCoupon.eligible_indices.length < cart.length
-                      "
-                      class="text-xs text-green-700"
-                    >
-                      <span class="font-medium">
-                        {{ t("appliedToSessions") }}:
-                      </span>
-                      <span class="ml-1">
-                        {{ validatedCoupon.eligible_indices.length }}
-                        {{ t("of") }} {{ cart.length }} {{ t("sessions") }} ({{
-                          validatedCoupon.eligible_indices
-                            .map((i) => i + 1)
-                            .join(", ")
-                        }})
-                      </span>
-                    </div>
-                  </div>
-                </div>
-
-                <!-- Separator -->
-                <div class="border-t border-gray-100 my-6"></div>
-
-                <!-- Amount Summary (transparent breakdown) -->
-                <div class="space-y-4">
-                  <h4
-                    class="text-sm font-medium text-gray-900"
-                  >
-                    {{ t("amountSummary") }}
-                  </h4>
-
-                  <!-- Multi-slot: sessions breakdown (cart mode) -->
-                  <div
-                    v-if="cart.length > 1"
-                    class="space-y-2 rounded-lg bg-gray-50 px-3 py-3"
-                  >
-                    <p
-                      class="text-xs font-medium text-gray-500"
-                    >
-                      {{ t("sessionsCalculation") }}
-                    </p>
-                    <div class="flex justify-between text-sm">
-                      <span class="text-gray-600">
-                        {{ cart.length }} {{ t("sessionsInCart") }}
-                      </span>
-                      <span class="font-medium text-gray-700">
-                        RM{{ formatPriceWhole(subtotalBeforeDiscount) }}
-                      </span>
-                    </div>
-                    <p class="text-xs text-gray-500">
-                      {{ t("sessionsSubtotal") }} ({{ cart.length }} ×
-                      {{ t("session") }})
-                    </p>
-                  </div>
-
-                  <!-- 1. Subtotal before discount (only when coupon applied) -->
-                  <div
-                    v-if="validatedCoupon"
-                    class="flex justify-between text-sm"
-                  >
-                    <span class="text-gray-600">{{
-                      t("subtotalBeforeDiscount")
-                    }}</span>
-                    <span class="font-medium text-gray-900"
-                      >RM{{ formatPriceWhole(subtotalBeforeDiscount) }}</span
-                    >
-                  </div>
-
-                  <!-- 2. Discount (if coupon applied) -->
-                  <div
-                    v-if="validatedCoupon && discountAmount > 0"
-                    class="flex justify-between text-sm"
-                  >
-                    <span class="text-gray-600">
-                      {{ t("discountApplied") }}
-                      ({{ validatedCoupon.code }})
+                    <span class="text-sm font-medium text-neutral-500">
+                      {{ t("total") || "Total" }}
                     </span>
-                    <span class="font-medium text-green-600"
-                      >-RM{{ formatPriceWhole(discountAmount) }}</span
-                    >
+                    <span class="font-semibold tabular-nums text-neutral-900">
+                      RM{{
+                        formatPriceWhole(
+                          group.total -
+                            group.indices.reduce(
+                              (sum, idx) => sum + getCartItemDiscount(idx),
+                              0,
+                            ),
+                        )
+                      }}
+                    </span>
                   </div>
+                </template>
 
-                  <!-- 3. Total after discount -->
-                  <div class="flex justify-between text-sm font-medium">
-                    <span class="text-gray-700">{{
-                      t("totalAfterDiscount")
-                    }}</span>
-                    <span class="text-gray-900"
-                      >RM{{ formatPriceWhole(grandTotal) }}</span
-                    >
-                  </div>
-
-                  <!-- 4. Deposit mode: deposit (pay now) + balance (at studio) -->
-                  <template v-if="paymentType === 'deposit'">
-                    <!-- Per-session deposit breakdown (cart) -->
-                    <div
-                      v-if="cartDepositPerItem.length > 0"
-                      class="space-y-1.5 rounded-lg bg-gray-50 px-3 py-3"
-                    >
-                      <p
-                        class="text-xs font-medium text-gray-500"
-                      >
-                        {{ t("depositPerSessionBreakdown") }}
-                      </p>
-                      <div
-                        v-for="(dep, idx) in cartDepositPerItem"
-                        :key="idx"
-                        class="flex justify-between text-sm"
-                      >
-                        <span class="text-gray-600">
-                          {{ t("sessionNumber", { n: idx + 1 }) }}
-                          <span class="text-gray-400 text-xs">
-                            ({{ cart[idx].theme.name }},
-                            {{ formatDate(cart[idx].date) }})
-                          </span>
-                        </span>
-                        <span class="font-medium text-gray-700">
-                          RM{{ formatPriceWhole(dep) }}
-                        </span>
-                      </div>
-                      <div
-                        class="flex justify-between text-sm pt-1.5 border-t border-gray-200 mt-1.5"
-                      >
-                        <span class="text-gray-600 font-medium">{{
-                          t("depositPayNow")
-                        }}</span>
-                        <span class="font-medium text-gray-900">
-                          RM{{ formatPriceWhole(effectiveDepositAmount) }}
-                        </span>
-                      </div>
-                    </div>
-                    <template v-else>
-                      <div class="flex justify-between text-sm">
-                        <span class="text-gray-600">{{
-                          t("depositPayNow")
-                        }}</span>
-                        <span class="font-medium text-gray-900"
-                          >RM{{
-                            formatPriceWhole(effectiveDepositAmount)
-                          }}</span
-                        >
-                      </div>
-                    </template>
-                    <p
-                      class="text-xs text-gray-500 -mt-0.5 pl-0 pr-2 text-right"
-                    >
-                      {{ t(depositExplanation.key, depositExplanation.params) }}
-                      <template
-                        v-if="
-                          depositAmount > 0 &&
-                          effectiveDepositAmount < depositAmount
-                        "
-                      >
-                        · {{ t("depositDiscountNote") }}
-                      </template>
-                    </p>
-                    <div class="flex justify-between text-sm">
-                      <span class="text-gray-600">{{
-                        t("balancePayAtStudio")
-                      }}</span>
-                      <span class="font-medium text-gray-700"
-                        >RM{{ formatPriceWhole(effectiveBalance) }}</span
-                      >
-                    </div>
-                  </template>
-
-                  <!-- 5. Transaction fee (on_top) -->
-                  <div
-                    v-if="chipFeeToAdd > 0"
-                    class="flex justify-between text-sm"
-                  >
-                    <span class="text-gray-600">{{ t("chipFee") }}</span>
-                    <span class="font-medium text-gray-900">RM1.00</span>
-                  </div>
-
-                  <div class="border-t border-gray-200 pt-3 mt-1">
-                    <!-- Amount to pay now - highlighted -->
-                    <div>
-                      <div class="flex justify-between items-center">
-                        <span
-                          class="text-base font-medium text-gray-900"
-                        >
-                          {{ t("amountToPay") }}
-                        </span>
-                        <span class="text-xl font-semibold tabular-nums text-gray-900">
-                          RM{{ formatPriceWhole(amountToPayNow) }}
-                        </span>
-                      </div>
-                      <p class="mt-1 text-xs leading-relaxed text-gray-500">
-                        {{
-                          paymentType === "deposit"
-                            ? t("amountToPayExplanation")
-                            : t("fullPaymentExplanation")
-                        }}
-                      </p>
-                    </div>
-                  </div>
-                </div>
-              </div>
-            </div>
-          </div>
-
-          <!-- Single Mode: Summary -->
-          <div
-            v-else-if="currentStep === 6 && !isCartModeEnabled"
-            class="space-y-5"
-          >
-            <p class="text-sm font-medium text-[var(--bk-muted)]">
-              {{ t("bookingSummaryDescription") }}
-            </p>
-            <!-- Booking Summary Card -->
-            <div class="bk-summary-panel">
-              <div class="bk-summary-section flex items-start justify-between gap-3">
-                <div class="min-w-0">
-                  <h3 class="bk-title text-base">
-                    {{ customerInfo.name }}
-                  </h3>
-                  <div
-                    class="mt-1.5 flex flex-col gap-1 text-sm font-medium text-[var(--bk-muted)] sm:flex-row sm:items-center sm:gap-3"
-                  >
-                    <div class="flex items-center gap-1.5">
-                      <Phone class="h-3.5 w-3.5 shrink-0" />
-                      <span class="truncate">{{ customerInfo.phone }}</span>
-                    </div>
-                    <div class="hidden h-3 w-px bg-[var(--bk-border-strong)] sm:block" />
-                    <div class="flex min-w-0 items-center gap-1.5">
-                      <Mail class="h-3.5 w-3.5 shrink-0" />
-                      <span class="truncate">{{ customerInfo.email }}</span>
-                    </div>
-                  </div>
-                </div>
-                <button
-                  @click="currentStep = 4"
-                  type="button"
-                  :aria-label="t('customerInformation')"
-                  class="-mr-2 flex h-9 w-9 items-center justify-center rounded-full text-[var(--bk-muted)] transition-colors hover:bg-[var(--bk-surface)] hover:text-[var(--bk-text)]"
-                >
-                  <Pencil class="h-4 w-4" />
-                </button>
-              </div>
-
-              <!-- Hold Timer Banner -->
-              <div
-                v-if="confirmedSlot && holdExpiresAt"
-                class="mx-0 mt-3 flex items-center gap-2 rounded-[var(--bk-radius-sm)] border border-amber-100/80 bg-amber-50/70 px-3 py-2 text-sm font-medium text-amber-800"
-              >
-                <Clock class="h-3.5 w-3.5" />
-                <span>{{ t("slotLocked") }}: {{ holdCountdown }}</span>
-              </div>
-
-              <div class="bk-summary-section">
-                <!-- 2. Main Booking Details -->
-                <div class="space-y-5">
-                  <!-- Package summary -->
-                  <template v-if="isPackageMode && activePackage">
-                    <div class="bk-session-row !py-0">
-                      <div class="bk-session-thumb">
-                        <img
-                          v-if="packageCoverImage"
-                          :src="packageCoverImage"
-                          :alt="activePackage.name"
-                          class="h-full w-full object-cover"
-                        />
-                        <div
-                          v-else
-                          class="flex h-full w-full items-center justify-center text-[var(--bk-faint)]"
-                        >
-                          <ImageIcon class="h-4 w-4" />
-                        </div>
-                      </div>
-                      <div class="min-w-0 flex-1">
-                        <div class="mb-1 flex items-start justify-between gap-3">
-                          <div class="min-w-0">
-                            <p
-                              class="text-[11px] font-medium uppercase tracking-wide text-[var(--bk-muted)]"
-                            >
-                              {{ t("packages") }}
-                            </p>
-                            <h4
-                              class="bk-title truncate text-[15px] sm:text-base"
-                            >
-                              {{ activePackage.name }}
-                            </h4>
-                            <p class="mt-0.5 text-xs text-[var(--bk-muted)]">
-                              {{ packageSummarySessions.length }}
-                              {{ t("themesInPackage") }}
-                            </p>
-                          </div>
-                          <span
-                            class="shrink-0 text-[15px] font-semibold tabular-nums text-[var(--bk-text)] sm:text-base"
-                          >
-                            RM{{ formatPriceWhole(activePackage.basePrice) }}
-                          </span>
-                        </div>
-                      </div>
-                    </div>
-
-                    <div
-                      v-for="session in packageSummarySessions"
-                      :key="session.sequence"
-                      class="rounded-[var(--bk-radius-sm)] border border-[var(--bk-border)] px-3 py-3"
-                    >
-                      <div class="mb-1 flex items-start justify-between gap-3">
-                        <div class="min-w-0">
-                          <div class="flex items-center gap-2">
-                            <span
-                              class="flex size-5 shrink-0 items-center justify-center rounded-full bg-[var(--bk-surface)] text-[10px] font-semibold text-[var(--bk-muted)]"
-                            >
-                              {{ session.sequence }}
-                            </span>
-                            <h4
-                              class="bk-title truncate text-sm sm:text-[15px]"
-                            >
-                              {{ session.theme.name }}
-                            </h4>
-                          </div>
-                        </div>
-                        <button
-                          type="button"
-                          class="-mr-1 flex h-8 w-8 shrink-0 items-center justify-center rounded-full text-[var(--bk-muted)] transition-colors hover:bg-[var(--bk-surface)] hover:text-[var(--bk-text)]"
-                          :aria-label="t('change')"
-                          @click="editPackageSession(session.sequence)"
-                        >
-                          <Pencil class="h-3.5 w-3.5" />
-                        </button>
-                      </div>
-                      <div class="mt-2 space-y-1.5 pl-7">
-                        <p
-                          class="flex items-center gap-2 text-sm font-medium text-[var(--bk-muted)]"
-                        >
-                          <Calendar
-                            class="h-3.5 w-3.5 shrink-0 text-[var(--bk-faint)]"
-                          />
-                          {{ formatDate(session.date) }}
-                        </p>
-                        <p
-                          class="text-sm font-semibold tabular-nums text-[var(--bk-text)]"
-                        >
-                          {{ session.slot?.start }} -
-                          {{ session.slot?.end }}
-                        </p>
-                      </div>
-
-                      <div
-                        v-if="
-                          sessionExtraPaxCost(session) > 0 ||
-                          sessionAddonLines(session).length > 0
-                        "
-                        class="mt-3 space-y-2 pl-7"
-                      >
-                        <div
-                          v-if="sessionExtraPaxCost(session) > 0"
-                          class="relative flex justify-between pl-4 text-sm before:absolute before:left-0 before:content-['+'] before:text-gray-400"
-                        >
-                          <span class="text-gray-500">
-                            {{ t("extraPaxLabel") }} (x{{
-                              session.pax - (session.theme.base_pax || 0)
-                            }})
-                          </span>
-                          <span class="font-medium text-gray-900"
-                            >+RM{{
-                              formatPriceWhole(sessionExtraPaxCost(session))
-                            }}</span
-                          >
-                        </div>
-                        <div
-                          v-for="line in sessionAddonLines(session)"
-                          :key="line.id"
-                          class="relative flex justify-between pl-4 text-sm before:absolute before:left-0 before:content-['+'] before:text-gray-400"
-                        >
-                          <span class="text-gray-500">
-                            {{ line.name }} (x{{ line.qty }})
-                          </span>
-                          <span class="font-medium text-gray-900"
-                            >+RM{{ formatPriceWhole(line.total) }}</span
-                          >
-                        </div>
-                      </div>
-                    </div>
-                  </template>
-
-                  <!-- Theme Item -->
-                  <div v-else class="bk-session-row !py-0">
+                <template v-else>
+                  <div class="bk-session-row !py-0">
                     <div class="bk-session-thumb">
                       <img
-                        v-if="selectedTheme?.images?.[0]"
-                        :src="selectedTheme.images[0]"
-                        :alt="selectedTheme?.name"
+                        v-if="group.item.theme.images?.[0]"
+                        :src="group.item.theme.images[0]"
+                        :alt="group.item.theme.name"
                         class="h-full w-full object-cover"
                       />
                       <div
@@ -6211,19 +7077,605 @@ watch(
                       </div>
                     </div>
                     <div class="min-w-0 flex-1">
+                      <div class="mb-1 flex items-start justify-between gap-3">
+                        <div class="flex min-w-0 flex-wrap items-center gap-2">
+                          <h4 class="bk-title truncate text-[15px] sm:text-base">
+                            {{ group.item.theme.name }}
+                          </h4>
+                          <span
+                            v-if="
+                              validatedCoupon &&
+                              isCartItemEligibleForCoupon(group.index)
+                            "
+                            class="inline-flex items-center gap-1 rounded bg-green-100 px-1.5 py-0.5 text-[11px] font-semibold text-green-800"
+                          >
+                            <Ticket class="h-3 w-3" />
+                            {{ validatedCoupon.code }}
+                          </span>
+                        </div>
+                        <span
+                          class="shrink-0 text-[15px] font-semibold tabular-nums sm:text-base"
+                        >
+                          RM{{
+                            formatPriceWhole(group.item.theme.base_price)
+                          }}
+                        </span>
+                      </div>
+                      <div class="space-y-1.5 text-sm font-medium text-neutral-500">
+                        <p>{{ formatDate(group.item.date) }}</p>
+                        <p class="font-semibold tabular-nums text-neutral-900">
+                          {{ group.item.slot.start }} -
+                          {{ group.item.slot.end }}
+                        </p>
+                      </div>
+                    </div>
+                  </div>
+
+                  <div
+                    v-if="
+                      Math.max(
+                        0,
+                        group.item.pax - (group.item.theme.base_pax || 0),
+                      ) > 0 ||
+                      Object.values(group.item.addons).some((v) => v > 0)
+                    "
+                    class="bk-summary-extras"
+                  >
+                    <div
+                      v-if="
+                        Math.max(
+                          0,
+                          group.item.pax - (group.item.theme.base_pax || 0),
+                        ) > 0
+                      "
+                      class="bk-summary-extra-row"
+                    >
+                      <span class="text-neutral-500">
+                        + {{ t("extraPaxLabel") }} (x{{
+                          Math.max(
+                            0,
+                            group.item.pax - (group.item.theme.base_pax || 0),
+                          )
+                        }})
+                      </span>
+                      <span class="font-medium tabular-nums text-neutral-900">
+                        +RM{{
+                          formatPriceWhole(
+                            Math.max(
+                              0,
+                              group.item.pax -
+                                (group.item.theme.base_pax || 0),
+                            ) * group.item.theme.extra_pax_price,
+                          )
+                        }}
+                      </span>
+                    </div>
+                    <template
+                      v-for="(qty, id) in group.item.addons"
+                      :key="id"
+                    >
+                      <div
+                        v-if="
+                          qty > 0 &&
+                          studioStore.addons.find((a) => a.id === id)
+                        "
+                        class="bk-summary-extra-row"
+                      >
+                        <span class="text-neutral-500">
+                          +
+                          {{
+                            studioStore.addons.find((a) => a.id === id)?.name
+                          }}
+                          (x{{ qty }})
+                        </span>
+                        <span class="font-medium tabular-nums text-neutral-900">
+                          +RM{{
+                            formatPriceWhole(
+                              (studioStore.addons.find((a) => a.id === id)
+                                ?.price || 0) * qty,
+                            )
+                          }}
+                        </span>
+                      </div>
+                    </template>
+                  </div>
+
+                  <div
+                    class="mt-3 flex items-center justify-between border-t border-neutral-100 pt-3"
+                  >
+                    <span class="text-sm font-medium text-neutral-500">
+                      {{ t("total") || "Total" }}
+                    </span>
+                    <span class="font-semibold tabular-nums text-neutral-900">
+                      RM{{
+                        formatPriceWhole(
+                          group.item.total - getCartItemDiscount(group.index),
+                        )
+                      }}
+                    </span>
+                  </div>
+                </template>
+              </div>
+            </div>
+
+            <!-- Coupon -->
+            <div class="bk-summary-card">
+              <div v-if="!validatedCoupon" class="flex gap-2">
+                <input
+                  v-model="couponCode"
+                  type="text"
+                  :placeholder="t('haveCoupon')"
+                  class="bk-input bk-input--flex bk-coupon-input"
+                  @keydown.enter.prevent="handleApplyCoupon"
+                />
+                <button
+                  type="button"
+                  class="bk-coupon-apply"
+                  :class="
+                    couponCode.trim()
+                      ? 'bk-coupon-apply--ready'
+                      : 'bk-coupon-apply--idle'
+                  "
+                  :disabled="!couponCode.trim() || isValidatingCoupon"
+                  @click="handleApplyCoupon"
+                >
+                  {{ isValidatingCoupon ? "..." : t("apply") || "Guna" }}
+                </button>
+              </div>
+
+              <p v-if="couponError" class="mt-2 text-xs text-red-600">
+                {{ couponError }}
+              </p>
+
+              <div
+                v-if="validatedCoupon"
+                class="space-y-2 rounded-xl bg-green-50 px-3 py-2.5"
+              >
+                <div class="flex items-center justify-between">
+                  <div class="flex items-center gap-2">
+                    <Ticket class="h-4 w-4 text-green-700" />
+                    <span class="font-semibold text-green-800">{{
+                      validatedCoupon.code
+                    }}</span>
+                    <span class="text-sm text-green-600"
+                      >(-RM{{ formatPriceWhole(discountAmount) }})</span
+                    >
+                  </div>
+                  <button
+                    type="button"
+                    :aria-label="validatedCoupon.code"
+                    class="rounded-full p-1 text-green-700 transition-colors hover:bg-green-100"
+                    @click="removeCoupon"
+                  >
+                    <X class="h-4 w-4" />
+                  </button>
+                </div>
+                <div
+                  v-if="
+                    validatedCoupon.eligible_indices &&
+                    validatedCoupon.eligible_indices.length > 0 &&
+                    validatedCoupon.eligible_indices.length < cart.length
+                  "
+                  class="text-xs text-green-700"
+                >
+                  <span class="font-medium">
+                    {{ t("appliedToSessions") }}:
+                  </span>
+                  <span class="ml-1">
+                    {{ validatedCoupon.eligible_indices.length }}
+                    {{ t("of") }} {{ cart.length }} {{ t("sessions") }} ({{
+                      validatedCoupon.eligible_indices
+                        .map((i) => i + 1)
+                        .join(", ")
+                    }})
+                  </span>
+                </div>
+              </div>
+            </div>
+
+            <!-- Amount Summary -->
+            <div class="bk-summary-amount">
+              <div class="bk-summary-amount-body">
+                <h4 class="text-sm font-medium text-neutral-900">
+                  {{ t("amountSummary") }}
+                </h4>
+
+                <div
+                  v-if="cart.length > 1"
+                  class="space-y-2 rounded-xl bg-neutral-50 px-3 py-3"
+                >
+                  <p class="text-xs font-medium text-neutral-500">
+                    {{ t("sessionsCalculation") }}
+                  </p>
+                  <div class="flex justify-between text-sm">
+                    <span class="text-neutral-600">
+                      {{ cart.length }} {{ t("sessionsInCart") }}
+                    </span>
+                    <span class="font-medium text-neutral-700">
+                      RM{{ formatPriceWhole(subtotalBeforeDiscount) }}
+                    </span>
+                  </div>
+                  <p class="text-xs text-neutral-500">
+                    {{ t("sessionsSubtotal") }} ({{ cart.length }} ×
+                    {{ t("session") }})
+                  </p>
+                </div>
+
+                <div
+                  v-if="validatedCoupon"
+                  class="flex justify-between text-sm"
+                >
+                  <span class="text-neutral-600">{{
+                    t("subtotalBeforeDiscount")
+                  }}</span>
+                  <span class="font-medium text-neutral-900"
+                    >RM{{ formatPriceWhole(subtotalBeforeDiscount) }}</span
+                  >
+                </div>
+
+                <div
+                  v-if="validatedCoupon && discountAmount > 0"
+                  class="flex justify-between text-sm"
+                >
+                  <span class="text-neutral-600">
+                    {{ t("discountApplied") }}
+                    ({{ validatedCoupon.code }})
+                  </span>
+                  <span class="font-medium text-green-600"
+                    >-RM{{ formatPriceWhole(discountAmount) }}</span
+                  >
+                </div>
+
+                <div class="flex justify-between text-sm font-medium">
+                  <span class="text-neutral-700">{{
+                    t("totalAfterDiscount")
+                  }}</span>
+                  <span class="text-neutral-900"
+                    >RM{{ formatPriceWhole(grandTotal) }}</span
+                  >
+                </div>
+
+                <template v-if="paymentType === 'deposit'">
+                  <div
+                    v-if="cartDepositPerItem.length > 0"
+                    class="space-y-1.5 rounded-xl bg-neutral-50 px-3 py-3"
+                  >
+                    <p class="text-xs font-medium text-neutral-500">
+                      {{ t("depositPerSessionBreakdown") }}
+                    </p>
+                    <div
+                      v-for="(dep, idx) in cartDepositPerItem"
+                      :key="idx"
+                      class="flex justify-between text-sm"
+                    >
+                      <span class="text-neutral-600">
+                        {{ t("sessionNumber", { n: idx + 1 }) }}
+                        <span class="text-xs text-neutral-400">
+                          ({{ cart[idx].theme.name }},
+                          {{ formatDate(cart[idx].date) }})
+                        </span>
+                      </span>
+                      <span class="font-medium text-neutral-700">
+                        RM{{ formatPriceWhole(dep) }}
+                      </span>
+                    </div>
+                    <div class="mt-1.5 border-t border-neutral-200 pt-1.5">
+                      <div class="flex justify-between text-sm">
+                        <span class="font-medium text-neutral-600">{{
+                          t("depositPayNow")
+                        }}</span>
+                        <span class="font-medium text-neutral-900">
+                          RM{{ formatPriceWhole(effectiveDepositAmount) }}
+                        </span>
+                      </div>
+                      <p class="mt-1 text-xs text-neutral-500">
+                        {{
+                          t(
+                            depositExplanation.key,
+                            depositExplanation.params,
+                          )
+                        }}
+                        <template
+                          v-if="
+                            depositAmount > 0 &&
+                            effectiveDepositAmount < depositAmount
+                          "
+                        >
+                          · {{ t("depositDiscountNote") }}
+                        </template>
+                      </p>
+                    </div>
+                  </div>
+                  <div v-else>
+                    <div class="flex justify-between text-sm">
+                      <span class="text-neutral-600">{{
+                        t("depositPayNow")
+                      }}</span>
+                      <span class="font-medium text-neutral-900"
+                        >RM{{
+                          formatPriceWhole(effectiveDepositAmount)
+                        }}</span
+                      >
+                    </div>
+                    <p class="mt-1 text-xs text-neutral-500">
+                      {{
+                        t(depositExplanation.key, depositExplanation.params)
+                      }}
+                      <template
+                        v-if="
+                          depositAmount > 0 &&
+                          effectiveDepositAmount < depositAmount
+                        "
+                      >
+                        · {{ t("depositDiscountNote") }}
+                      </template>
+                    </p>
+                  </div>
+                  <div class="flex justify-between text-sm">
+                    <span class="text-neutral-600">{{
+                      t("balancePayAtStudio")
+                    }}</span>
+                    <span class="font-medium text-neutral-700"
+                      >RM{{ formatPriceWhole(effectiveBalance) }}</span
+                    >
+                  </div>
+                </template>
+
+                <div
+                  v-if="chipFeeToAdd > 0"
+                  class="flex justify-between text-sm"
+                >
+                  <span class="text-neutral-600">{{ t("chipFee") }}</span>
+                  <span class="font-medium text-neutral-900">RM1.00</span>
+                </div>
+              </div>
+
+              <div class="bk-summary-amount-footer">
+                <div class="flex items-center justify-between gap-3">
+                  <span class="text-base font-medium text-neutral-900">
+                    {{ t("amountToPay") }}
+                  </span>
+                  <span
+                    class="text-xl font-semibold tabular-nums text-neutral-900"
+                  >
+                    RM{{ formatPriceWhole(amountToPayNow) }}
+                  </span>
+                </div>
+                <p class="mt-1 text-xs leading-relaxed text-neutral-500">
+                  {{
+                    paymentType === "deposit"
+                      ? t("amountToPayExplanation")
+                      : t("fullPaymentExplanation")
+                  }}
+                </p>
+              </div>
+            </div>
+          </div>
+
+          <!-- Single Mode: Summary -->
+          <div
+            v-else-if="currentStep === 6 && !isCartModeEnabled"
+            class="space-y-4"
+          >
+            <p class="text-sm font-medium text-[var(--bk-muted)]">
+              {{ t("bookingSummaryDescription") }}
+            </p>
+
+            <div
+              v-if="confirmedSlot && holdExpiresAt"
+              class="flex items-center gap-2 rounded-xl border border-amber-100/80 bg-amber-50/70 px-3 py-2 text-sm font-medium text-amber-800"
+            >
+              <Clock class="h-3.5 w-3.5" />
+              <span>
+                {{ t("slotReservedFor").split("{time}")[0] }}
+                <span class="tabular-nums">{{ holdCountdown }}</span>
+                {{ t("slotReservedFor").split("{time}")[1] || "" }}
+              </span>
+            </div>
+
+            <!-- Customer Details -->
+            <div class="bk-summary-card">
+              <div class="flex items-start justify-between gap-3">
+                <div class="min-w-0">
+                  <p class="bk-summary-card-label">
+                    {{ t("customerDetails") }}
+                  </p>
+                  <h3 class="bk-title mt-1.5 text-base">
+                    {{ customerInfo.name }}
+                  </h3>
+                  <div
+                    class="mt-1.5 flex flex-col gap-1 text-sm font-medium text-neutral-500 sm:flex-row sm:items-center sm:gap-3"
+                  >
+                    <div class="flex items-center gap-1.5">
+                      <Phone class="h-3.5 w-3.5 shrink-0" />
+                      <span class="truncate">{{ customerInfo.phone }}</span>
+                    </div>
+                    <div class="hidden h-3 w-px bg-neutral-200 sm:block" />
+                    <div class="flex min-w-0 items-center gap-1.5">
+                      <Mail class="h-3.5 w-3.5 shrink-0" />
+                      <span class="truncate">{{ customerInfo.email }}</span>
+                    </div>
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  class="bk-summary-edit"
+                  :aria-label="t('customerInformation')"
+                  @click="currentStep = 4"
+                >
+                  <Pencil class="h-4 w-4" />
+                </button>
+              </div>
+            </div>
+
+            <!-- Booking Details -->
+            <div class="bk-summary-card">
+              <div class="mb-3 flex items-start justify-between gap-3">
+                <p class="bk-summary-card-label">
+                  {{ t("bookingDetails") }}
+                </p>
+                <button
+                  type="button"
+                  class="bk-summary-edit"
+                  :aria-label="t('bookingDetails')"
+                  @click="currentStep = 3"
+                >
+                  <Pencil class="h-4 w-4" />
+                </button>
+              </div>
+
+              <!-- Package summary -->
+              <template v-if="isPackageMode && activePackage">
+                <div class="bk-session-row !py-0">
+                  <div class="bk-session-thumb">
+                    <img
+                      v-if="packageCoverImage"
+                      :src="packageCoverImage"
+                      :alt="activePackage.name"
+                      class="h-full w-full object-cover"
+                    />
+                    <div
+                      v-else
+                      class="flex h-full w-full items-center justify-center text-[var(--bk-faint)]"
+                    >
+                      <ImageIcon class="h-4 w-4" />
+                    </div>
+                  </div>
+                  <div class="min-w-0 flex-1">
+                    <div class="flex items-start justify-between gap-3">
+                      <div class="min-w-0">
+                        <p
+                          class="text-[11px] font-medium uppercase tracking-wide text-neutral-500"
+                        >
+                          {{ t("packages") }}
+                        </p>
+                        <h4 class="bk-title truncate text-[15px] sm:text-base">
+                          {{ activePackage.name }}
+                        </h4>
+                        <p class="mt-0.5 text-xs text-neutral-500">
+                          {{ packageSummarySessions.length }}
+                          {{ t("themesInPackage") }}
+                        </p>
+                      </div>
+                      <span
+                        class="shrink-0 text-[15px] font-semibold tabular-nums sm:text-base"
+                      >
+                        RM{{ formatPriceWhole(activePackage.basePrice) }}
+                      </span>
+                    </div>
+                  </div>
+                </div>
+
+                <div
+                  v-for="session in packageSummarySessions"
+                  :key="session.sequence"
+                  class="mt-3 rounded-xl border border-[#E5E0D5] px-3 py-3"
+                >
+                  <div class="flex items-start justify-between gap-3">
+                    <div class="flex min-w-0 items-center gap-2">
+                      <span
+                        class="flex size-5 shrink-0 items-center justify-center rounded-full bg-neutral-100 text-[10px] font-semibold text-neutral-500"
+                      >
+                        {{ session.sequence }}
+                      </span>
+                      <h4 class="bk-title truncate text-sm sm:text-[15px]">
+                        {{ session.theme.name }}
+                      </h4>
+                    </div>
+                    <button
+                      type="button"
+                      class="bk-summary-edit !h-8 !w-8"
+                      :aria-label="t('change')"
+                      @click="editPackageSession(session.sequence)"
+                    >
+                      <Pencil class="h-3.5 w-3.5" />
+                    </button>
+                  </div>
+                  <div class="mt-2 space-y-1.5">
+                    <p
+                      class="flex items-center gap-2 text-sm font-medium text-neutral-500"
+                    >
+                      <Calendar class="h-3.5 w-3.5 shrink-0 text-neutral-400" />
+                      {{ formatDate(session.date) }}
+                    </p>
+                    <p class="text-sm font-semibold tabular-nums text-neutral-900">
+                      {{ session.slot?.start }} - {{ session.slot?.end }}
+                    </p>
+                  </div>
+
+                  <div
+                    v-if="
+                      sessionExtraPaxCost(session) > 0 ||
+                      sessionAddonLines(session).length > 0
+                    "
+                    class="bk-summary-extras"
+                  >
+                    <div
+                      v-if="sessionExtraPaxCost(session) > 0"
+                      class="bk-summary-extra-row"
+                    >
+                      <span class="text-neutral-500">
+                        + {{ t("extraPaxLabel") }} (x{{
+                          session.pax - (session.theme.base_pax || 0)
+                        }})
+                      </span>
+                      <span class="font-medium tabular-nums text-neutral-900"
+                        >+RM{{
+                          formatPriceWhole(sessionExtraPaxCost(session))
+                        }}</span
+                      >
+                    </div>
+                    <div
+                      v-for="line in sessionAddonLines(session)"
+                      :key="line.id"
+                      class="bk-summary-extra-row"
+                    >
+                      <span class="text-neutral-500">
+                        + {{ line.name }} (x{{ line.qty }})
+                      </span>
+                      <span class="font-medium tabular-nums text-neutral-900"
+                        >+RM{{ formatPriceWhole(line.total) }}</span
+                      >
+                    </div>
+                  </div>
+                </div>
+              </template>
+
+              <!-- Theme Item -->
+              <template v-else>
+                <div class="bk-session-row !py-0">
+                  <div class="bk-session-thumb">
+                    <img
+                      v-if="selectedTheme?.images?.[0]"
+                      :src="selectedTheme.images[0]"
+                      :alt="selectedTheme?.name"
+                      class="h-full w-full object-cover"
+                    />
+                    <div
+                      v-else
+                      class="flex h-full w-full items-center justify-center text-[var(--bk-faint)]"
+                    >
+                      <ImageIcon class="h-4 w-4" />
+                    </div>
+                  </div>
+                  <div class="min-w-0 flex-1">
                     <div class="mb-1 flex items-start justify-between gap-3">
                       <h4 class="bk-title truncate text-[15px] sm:text-base">
                         {{ selectedTheme?.name }}
                       </h4>
-                      <span class="shrink-0 text-[15px] font-semibold tabular-nums text-[var(--bk-text)] sm:text-base">
+                      <span
+                        class="shrink-0 text-[15px] font-semibold tabular-nums sm:text-base"
+                      >
                         RM{{
                           formatPriceWhole(selectedTheme?.base_price || 0)
                         }}
                       </span>
                     </div>
                     <div class="mt-1 space-y-2">
-                      <p class="flex items-center gap-2 text-sm font-medium text-[var(--bk-muted)]">
-                        <Calendar class="h-4 w-4 shrink-0 text-[var(--bk-faint)]" />
+                      <p
+                        class="flex items-center gap-2 text-sm font-medium text-neutral-500"
+                      >
+                        <Calendar class="h-4 w-4 shrink-0 text-neutral-400" />
                         {{ formatDate(selectedDate) }}
                       </p>
                       <div
@@ -6242,415 +7694,374 @@ watch(
                       </div>
                       <p
                         v-else
-                        class="text-sm font-semibold tabular-nums text-[var(--bk-text)]"
+                        class="text-sm font-semibold tabular-nums text-neutral-900"
                       >
                         {{ selectedSlot?.start }} - {{ selectedSlot?.end }}
                       </p>
                     </div>
+                  </div>
+                </div>
 
-                    <!-- Extras (Pax & Addons) -->
-                    <div
-                      v-if="
-                        extraPaxCost > 0 ||
-                        Object.values(selectedAddons).some((v) => v > 0) ||
-                        specialPricingAmount !== 0
+                <div
+                  v-if="
+                    extraPaxCost > 0 ||
+                    Object.values(selectedAddons).some((v) => v > 0) ||
+                    specialPricingAmount !== 0
+                  "
+                  class="bk-summary-extras"
+                >
+                  <div
+                    v-if="specialPricingAmount !== 0"
+                    class="bk-summary-extra-row"
+                  >
+                    <span class="text-neutral-500">
+                      {{ specialPricingAmount > 0 ? "+" : "-" }}
+                      {{ specialPricingMessage || t("specialDate") }}
+                    </span>
+                    <span
+                      class="font-medium tabular-nums"
+                      :class="
+                        specialPricingAmount > 0
+                          ? 'text-neutral-900'
+                          : 'text-green-600'
                       "
-                      class="mt-4 space-y-2"
                     >
-                      <div
-                        v-if="specialPricingAmount !== 0"
-                        class="flex justify-between text-sm pl-4 relative"
-                      >
-                        <span class="absolute left-0 text-gray-400">
-                          {{ specialPricingAmount > 0 ? "+" : "-" }}
-                        </span>
-                        <span class="text-gray-500">
-                          {{ specialPricingMessage || t("specialDate") }}
-                        </span>
-                        <span
-                          class="font-medium"
-                          :class="
-                            specialPricingAmount > 0
-                              ? 'text-gray-900'
-                              : 'text-green-600'
-                          "
-                        >
-                          {{ specialPricingAmount > 0 ? "+" : "-" }}RM{{
-                            formatPriceWhole(Math.abs(specialPricingAmount))
-                          }}
-                        </span>
-                      </div>
-
-                      <div
-                        v-if="extraPaxCost > 0"
-                        class="flex justify-between text-sm pl-4 relative before:content-['+'] before:absolute before:left-0 before:text-gray-400"
-                      >
-                        <span class="text-gray-500">
-                          {{ t("extraPaxLabel") }} (x{{
-                            paxCount - (selectedTheme!.base_pax || 0)
-                          }})
-                        </span>
-                        <span class="font-medium text-gray-900"
-                          >+RM{{ formatPriceWhole(extraPaxCost) }}</span
-                        >
-                      </div>
-
-                      <template v-for="(qty, id) in selectedAddons" :key="id">
-                        <div
-                          v-if="qty > 0"
-                          class="flex justify-between text-sm pl-4 relative before:content-['+'] before:absolute before:left-0 before:text-gray-400"
-                        >
-                          <span class="text-gray-500">
-                            {{
-                              studioStore.addons.find((a) => a.id === id)?.name
-                            }}
-                            (x{{ qty }})
-                          </span>
-                          <span class="font-medium text-gray-900">
-                            +RM{{
-                              formatPriceWhole(
-                                (studioStore.addons.find((a) => a.id === id)
-                                  ?.price || 0) * qty,
-                              )
-                            }}
-                          </span>
-                        </div>
-                      </template>
-                    </div>
-                    </div>
+                      {{ specialPricingAmount > 0 ? "+" : "-" }}RM{{
+                        formatPriceWhole(Math.abs(specialPricingAmount))
+                      }}
+                    </span>
                   </div>
 
-                  <!-- Separator -->
-                  <div class="border-t border-[var(--bk-border)]" />
-
-                  <!-- 3. Coupon Section -->
-                  <div>
-                    <div v-if="!validatedCoupon" class="flex gap-2">
-                      <input
-                        type="text"
-                        v-model="couponCode"
-                        :placeholder="t('haveCoupon')"
-                        class="bk-input bk-input--flex"
-                        @keydown.enter.prevent="handleApplyCoupon"
-                      />
-                      <button
-                        @click="handleApplyCoupon"
-                        :disabled="!couponCode.trim() || isValidatingCoupon"
-                        type="button"
-                        class="bk-cta-primary bk-cta-primary--inline !min-w-0 px-5"
-                      >
-                        {{ isValidatingCoupon ? "..." : t("apply") || "Guna" }}
-                      </button>
-                    </div>
-
-                    <p
-                      v-if="couponError"
-                      class="mt-2 text-xs text-red-600"
+                  <div v-if="extraPaxCost > 0" class="bk-summary-extra-row">
+                    <span class="text-neutral-500">
+                      + {{ t("extraPaxLabel") }} (x{{
+                        paxCount - (selectedTheme!.base_pax || 0)
+                      }})
+                    </span>
+                    <span class="font-medium tabular-nums text-neutral-900"
+                      >+RM{{ formatPriceWhole(extraPaxCost) }}</span
                     >
-                      {{ couponError }}
+                  </div>
+
+                  <template v-for="(qty, id) in selectedAddons" :key="id">
+                    <div v-if="qty > 0" class="bk-summary-extra-row">
+                      <span class="text-neutral-500">
+                        +
+                        {{
+                          studioStore.addons.find((a) => a.id === id)?.name
+                        }}
+                        (x{{ qty }})
+                      </span>
+                      <span class="font-medium tabular-nums text-neutral-900">
+                        +RM{{
+                          formatPriceWhole(
+                            (studioStore.addons.find((a) => a.id === id)
+                              ?.price || 0) * qty,
+                          )
+                        }}
+                      </span>
+                    </div>
+                  </template>
+                </div>
+              </template>
+            </div>
+
+            <!-- Coupon -->
+            <div class="bk-summary-card">
+              <div v-if="!validatedCoupon" class="flex gap-2">
+                <input
+                  v-model="couponCode"
+                  type="text"
+                  :placeholder="t('haveCoupon')"
+                  class="bk-input bk-input--flex bk-coupon-input"
+                  @keydown.enter.prevent="handleApplyCoupon"
+                />
+                <button
+                  type="button"
+                  class="bk-coupon-apply"
+                  :class="
+                    couponCode.trim()
+                      ? 'bk-coupon-apply--ready'
+                      : 'bk-coupon-apply--idle'
+                  "
+                  :disabled="!couponCode.trim() || isValidatingCoupon"
+                  @click="handleApplyCoupon"
+                >
+                  {{ isValidatingCoupon ? "..." : t("apply") || "Guna" }}
+                </button>
+              </div>
+
+              <p v-if="couponError" class="mt-2 text-xs text-red-600">
+                {{ couponError }}
+              </p>
+
+              <div
+                v-if="validatedCoupon"
+                class="space-y-2 rounded-xl bg-green-50 px-3 py-2.5"
+              >
+                <div class="flex items-center justify-between">
+                  <div class="flex items-center gap-2">
+                    <Ticket class="h-4 w-4 text-green-700" />
+                    <span class="font-medium text-green-700">{{
+                      validatedCoupon.code
+                    }}</span>
+                    <span class="text-sm text-green-600"
+                      >(-RM{{ formatPriceWhole(discountAmount) }})</span
+                    >
+                  </div>
+                  <button
+                    type="button"
+                    :aria-label="validatedCoupon.code"
+                    class="rounded-full p-1 text-green-700 transition-colors hover:bg-green-100"
+                    @click="removeCoupon"
+                  >
+                    <X class="h-4 w-4" />
+                  </button>
+                </div>
+                <div
+                  v-if="
+                    !isCartModeEnabled &&
+                    singleModeSlotCount > 1 &&
+                    validatedCoupon &&
+                    discountAmount > 0
+                  "
+                  class="text-xs text-green-700"
+                >
+                  <span class="font-medium">
+                    {{ t("appliedToAllSessions") }}
+                    {{ singleModeSlotCount }} {{ t("sessions") }}
+                  </span>
+                </div>
+              </div>
+            </div>
+
+            <!-- Amount Summary -->
+            <div class="bk-summary-amount">
+              <div class="bk-summary-amount-body">
+                <h4 class="text-sm font-medium text-neutral-900">
+                  {{ t("amountSummary") }}
+                </h4>
+
+                <div
+                  v-if="singleModeSlotCount > 1"
+                  class="space-y-2 rounded-xl bg-neutral-50 px-3 py-3"
+                >
+                  <p class="text-xs font-medium text-neutral-500">
+                    {{ t("sessionsCalculation") }}
+                  </p>
+                  <div
+                    v-if="validatedCoupon && singleModeSlotCount > 1"
+                    class="mb-2 border-b border-neutral-200 pb-2"
+                  >
+                    <p class="mb-1.5 text-xs text-neutral-600">
+                      {{ t("sessions") }}:
                     </p>
-
-                    <!-- Applied Coupon -->
-                    <div
-                      v-if="validatedCoupon"
-                      class="space-y-2 rounded-lg bg-green-50 px-3 py-2.5"
-                    >
-                      <div class="flex items-center justify-between">
-                        <div class="flex items-center gap-2">
-                          <Ticket class="w-4 h-4 text-green-700" />
-                          <span class="font-medium text-green-700">{{
-                            validatedCoupon.code
-                          }}</span>
-                          <span class="text-green-600 text-sm"
-                            >(-RM{{ formatPriceWhole(discountAmount) }})</span
-                          >
-                        </div>
-                        <button
-                          @click="removeCoupon"
-                          type="button"
-                        :aria-label="validatedCoupon.code"
-                        class="rounded-full p-1 text-green-700 transition-colors hover:bg-green-100"
-                        >
-                          <X class="w-4 h-4" />
-                        </button>
-                      </div>
-                      <!-- Show which slots are eligible (single mode multi-slot - all slots share same date, so all or none) -->
-                      <div
-                        v-if="
-                          !isCartModeEnabled &&
-                          singleModeSlotCount > 1 &&
-                          validatedCoupon &&
-                          discountAmount > 0
+                    <div class="flex flex-wrap gap-1.5">
+                      <span
+                        v-for="(slot, idx) in confirmedSlots.length > 0
+                          ? confirmedSlots
+                          : selectedSlots"
+                        :key="idx"
+                        class="inline-flex items-center gap-1 rounded px-2 py-0.5 text-xs"
+                        :class="
+                          validatedCoupon && discountAmount > 0
+                            ? 'bg-green-100 font-medium text-green-700'
+                            : 'bg-neutral-100 text-neutral-600'
                         "
-                        class="text-xs text-green-700"
                       >
-                        <span class="font-medium">
-                          {{ t("appliedToAllSessions") }}
-                          {{ singleModeSlotCount }} {{ t("sessions") }}
-                        </span>
-                      </div>
+                        <span>{{ slot.start }} - {{ slot.end }}</span>
+                        <Ticket
+                          v-if="validatedCoupon && discountAmount > 0"
+                          class="h-3 w-3"
+                        />
+                      </span>
                     </div>
-                  </div>
-
-                  <!-- Separator -->
-                  <div class="border-t border-gray-100"></div>
-
-                  <!-- Amount Summary (transparent breakdown) -->
-                  <div class="space-y-4">
-                    <h4
-                      class="text-sm font-medium text-gray-900"
+                    <p
+                      v-if="validatedCoupon && discountAmount > 0"
+                      class="mt-1.5 flex items-center gap-1 text-xs text-green-700"
                     >
-                      {{ t("amountSummary") }}
-                    </h4>
-
-                    <!-- Single mode multi-slot: sessions calculation breakdown -->
+                      <Ticket class="h-3 w-3" />
+                      {{ t("couponAppliedToAllSessions") }}
+                    </p>
+                  </div>
+                  <template v-if="addonsApplyTo === 'all'">
+                    <div class="flex justify-between text-sm">
+                      <span class="text-neutral-600">{{
+                        t("perSessionWithAddons")
+                      }}</span>
+                      <span class="font-medium text-neutral-700"
+                        >RM{{
+                          formatPriceWhole(singleModePerSessionAmount)
+                        }}</span
+                      >
+                    </div>
+                    <div class="flex justify-between text-sm">
+                      <span class="text-neutral-600">
+                        × {{ singleModeSlotCount }} {{ t("sessions") }}
+                      </span>
+                      <span class="font-medium text-neutral-900"
+                        >RM{{
+                          formatPriceWhole(
+                            singleModePerSessionAmount * singleModeSlotCount,
+                          )
+                        }}</span
+                      >
+                    </div>
+                  </template>
+                  <template v-else>
+                    <div class="flex justify-between text-sm">
+                      <span class="text-neutral-600">{{
+                        t("firstSessionWithAddons")
+                      }}</span>
+                      <span class="font-medium text-neutral-700"
+                        >RM{{ formatPriceWhole(currentItemTotal) }}</span
+                      >
+                    </div>
                     <div
                       v-if="singleModeSlotCount > 1"
-                      class="space-y-2 rounded-lg bg-gray-50 px-3 py-3"
-                    >
-                      <p
-                        class="text-xs font-medium text-gray-500"
-                      >
-                        {{ t("sessionsCalculation") }}
-                      </p>
-                      <!-- Show slots with coupon badges -->
-                      <div
-                        v-if="validatedCoupon && singleModeSlotCount > 1"
-                        class="mb-2 pb-2 border-b border-gray-200"
-                      >
-                        <p class="text-xs text-gray-600 mb-1.5">
-                          {{ t("sessions") }}:
-                        </p>
-                        <div class="flex flex-wrap gap-1.5">
-                          <span
-                            v-for="(slot, idx) in confirmedSlots.length > 0
-                              ? confirmedSlots
-                              : selectedSlots"
-                            :key="idx"
-                            class="inline-flex items-center gap-1 px-2 py-0.5 rounded text-xs"
-                            :class="
-                              validatedCoupon && discountAmount > 0
-                                ? 'bg-green-100 text-green-700 font-medium'
-                                : 'bg-gray-100 text-gray-600'
-                            "
-                          >
-                            <span>{{ slot.start }} - {{ slot.end }}</span>
-                            <Ticket
-                              v-if="validatedCoupon && discountAmount > 0"
-                              class="w-3 h-3"
-                            />
-                          </span>
-                        </div>
-                        <p
-                          v-if="validatedCoupon && discountAmount > 0"
-                          class="text-xs text-green-700 mt-1.5 flex items-center gap-1"
-                        >
-                          <Ticket class="w-3 h-3" />
-                          {{ t("couponAppliedToAllSessions") }}
-                        </p>
-                      </div>
-                      <template v-if="addonsApplyTo === 'all'">
-                        <div class="flex justify-between text-sm">
-                          <span class="text-gray-600">{{
-                            t("perSessionWithAddons")
-                          }}</span>
-                          <span class="font-medium text-gray-700"
-                            >RM{{
-                              formatPriceWhole(singleModePerSessionAmount)
-                            }}</span
-                          >
-                        </div>
-                        <div class="flex justify-between text-sm">
-                          <span class="text-gray-600">
-                            × {{ singleModeSlotCount }} {{ t("sessions") }}
-                          </span>
-                          <span class="font-medium text-gray-900"
-                            >RM{{
-                              formatPriceWhole(
-                                singleModePerSessionAmount *
-                                  singleModeSlotCount,
-                              )
-                            }}</span
-                          >
-                        </div>
-                      </template>
-                      <template v-else>
-                        <div class="flex justify-between text-sm">
-                          <span class="text-gray-600">{{
-                            t("firstSessionWithAddons")
-                          }}</span>
-                          <span class="font-medium text-gray-700"
-                            >RM{{ formatPriceWhole(currentItemTotal) }}</span
-                          >
-                        </div>
-                        <div
-                          v-if="singleModeSlotCount > 1"
-                          class="flex justify-between text-sm"
-                        >
-                          <span class="text-gray-600">
-                            {{ t("additionalSessionsNoAddons") }}
-                            <br />
-                            ({{ singleModeSlotCount - 1 }} × RM{{
-                              formatPriceWhole(singleModeSessionWithoutAddons)
-                            }})
-                          </span>
-                          <span class="font-medium text-gray-700"
-                            >RM{{
-                              formatPriceWhole(
-                                singleModeSessionWithoutAddons *
-                                  (singleModeSlotCount - 1),
-                              )
-                            }}</span
-                          >
-                        </div>
-                        <div
-                          class="flex justify-between text-sm pt-1 border-t border-gray-100"
-                        >
-                          <span class="text-gray-600 font-medium">{{
-                            t("sessionsSubtotal")
-                          }}</span>
-                          <span class="font-medium text-gray-900"
-                            >RM{{
-                              formatPriceWhole(subtotalBeforeDiscount)
-                            }}</span
-                          >
-                        </div>
-                      </template>
-                      <!-- Discount per slot breakdown (if coupon applied) -->
-                      <div
-                        v-if="
-                          validatedCoupon &&
-                          discountAmount > 0 &&
-                          singleModeSlotCount > 1
-                        "
-                        class="pt-2 mt-2 border-t border-gray-200"
-                      >
-                        <div
-                          class="flex justify-between text-sm text-green-700"
-                        >
-                          <span class="flex items-center gap-1">
-                            <Ticket class="w-3 h-3" />
-                            {{ t("discountPerSession") }}
-                          </span>
-                          <span class="font-medium">
-                            -RM{{
-                              formatPriceWhole(
-                                Math.floor(
-                                  discountAmount / singleModeSlotCount,
-                                ),
-                              )
-                            }}
-                          </span>
-                        </div>
-                        <div
-                          class="flex justify-between text-sm text-green-700 font-medium mt-1"
-                        >
-                          <span>{{ t("totalDiscount") }}</span>
-                          <span>-RM{{ formatPriceWhole(discountAmount) }}</span>
-                        </div>
-                      </div>
-                    </div>
-
-                    <!-- 1. Subtotal before discount (only when coupon applied) -->
-                    <div
-                      v-if="validatedCoupon"
                       class="flex justify-between text-sm"
                     >
-                      <span class="text-gray-600">{{
-                        t("subtotalBeforeDiscount")
-                      }}</span>
-                      <span class="font-medium text-gray-900"
-                        >RM{{ formatPriceWhole(subtotalBeforeDiscount) }}</span
-                      >
-                    </div>
-
-                    <!-- 2. Discount (if coupon applied) -->
-                    <div
-                      v-if="validatedCoupon && discountAmount > 0"
-                      class="flex justify-between text-sm"
-                    >
-                      <span class="text-gray-600">
-                        {{ t("discountApplied") }}
-                        ({{ validatedCoupon.code }})
+                      <span class="text-neutral-600">
+                        {{ t("additionalSessionsNoAddons") }}
+                        <br />
+                        ({{ singleModeSlotCount - 1 }} × RM{{
+                          formatPriceWhole(singleModeSessionWithoutAddons)
+                        }})
                       </span>
-                      <span class="font-medium text-green-600"
-                        >-RM{{ formatPriceWhole(discountAmount) }}</span
+                      <span class="font-medium text-neutral-700"
+                        >RM{{
+                          formatPriceWhole(
+                            singleModeSessionWithoutAddons *
+                              (singleModeSlotCount - 1),
+                          )
+                        }}</span
                       >
                     </div>
-
-                    <!-- 3. Total after discount -->
-                    <div class="flex justify-between text-sm font-medium">
-                      <span class="text-gray-700">{{
-                        t("totalAfterDiscount")
+                    <div
+                      class="flex justify-between border-t border-neutral-100 pt-1 text-sm"
+                    >
+                      <span class="font-medium text-neutral-600">{{
+                        t("sessionsSubtotal")
                       }}</span>
-                      <span class="text-gray-900"
-                        >RM{{ formatPriceWhole(grandTotal) }}</span
+                      <span class="font-medium text-neutral-900"
+                        >RM{{
+                          formatPriceWhole(subtotalBeforeDiscount)
+                        }}</span
                       >
                     </div>
+                  </template>
+                  <div
+                    v-if="
+                      validatedCoupon &&
+                      discountAmount > 0 &&
+                      singleModeSlotCount > 1
+                    "
+                    class="mt-2 border-t border-neutral-200 pt-2"
+                  >
+                    <div class="flex justify-between text-sm text-green-700">
+                      <span class="flex items-center gap-1">
+                        <Ticket class="h-3 w-3" />
+                        {{ t("discountPerSession") }}
+                      </span>
+                      <span class="font-medium">
+                        -RM{{
+                          formatPriceWhole(
+                            Math.floor(discountAmount / singleModeSlotCount),
+                          )
+                        }}
+                      </span>
+                    </div>
+                    <div
+                      class="mt-1 flex justify-between text-sm font-medium text-green-700"
+                    >
+                      <span>{{ t("totalDiscount") }}</span>
+                      <span>-RM{{ formatPriceWhole(discountAmount) }}</span>
+                    </div>
+                  </div>
+                </div>
 
-                    <!-- 4. Deposit mode: deposit (pay now) + balance (at studio) -->
-                    <template v-if="paymentType === 'deposit'">
-                      <!-- Per-slot deposit breakdown (single mode multi-slot) -->
-                      <div
-                        v-if="singleModeDepositPerSlot.length > 1"
-                        class="space-y-1.5 rounded-lg bg-gray-50 px-3 py-3"
-                      >
-                        <p
-                          class="text-xs font-medium text-gray-500"
-                        >
-                          {{ t("depositPerSessionBreakdown") }}
-                        </p>
-                        <div
-                          v-for="(dep, idx) in singleModeDepositPerSlot"
-                          :key="idx"
-                          class="flex justify-between text-sm"
-                        >
-                          <span class="text-gray-600">
-                            {{ t("sessionNumber", { n: idx + 1 }) }}
-                            <span class="text-gray-400 text-xs">
-                              ({{
-                                (confirmedSlots.length > 0
-                                  ? confirmedSlots
-                                  : selectedSlots)[idx]?.start
-                              }}-{{
-                                (confirmedSlots.length > 0
-                                  ? confirmedSlots
-                                  : selectedSlots)[idx]?.end
-                              }})
-                            </span>
-                          </span>
-                          <span class="font-medium text-gray-700">
-                            RM{{ formatPriceWhole(dep) }}
-                          </span>
-                        </div>
-                        <div
-                          class="flex justify-between text-sm pt-1.5 border-t border-gray-200 mt-1.5"
-                        >
-                          <span class="text-gray-600 font-medium">{{
-                            t("depositPayNow")
-                          }}</span>
-                          <span class="font-medium text-gray-900">
-                            RM{{ formatPriceWhole(effectiveDepositAmount) }}
-                          </span>
-                        </div>
+                <div
+                  v-if="validatedCoupon"
+                  class="flex justify-between text-sm"
+                >
+                  <span class="text-neutral-600">{{
+                    t("subtotalBeforeDiscount")
+                  }}</span>
+                  <span class="font-medium text-neutral-900"
+                    >RM{{ formatPriceWhole(subtotalBeforeDiscount) }}</span
+                  >
+                </div>
+
+                <div
+                  v-if="validatedCoupon && discountAmount > 0"
+                  class="flex justify-between text-sm"
+                >
+                  <span class="text-neutral-600">
+                    {{ t("discountApplied") }}
+                    ({{ validatedCoupon.code }})
+                  </span>
+                  <span class="font-medium text-green-600"
+                    >-RM{{ formatPriceWhole(discountAmount) }}</span
+                  >
+                </div>
+
+                <div class="flex justify-between text-sm font-medium">
+                  <span class="text-neutral-700">{{
+                    t("totalAfterDiscount")
+                  }}</span>
+                  <span class="text-neutral-900"
+                    >RM{{ formatPriceWhole(grandTotal) }}</span
+                  >
+                </div>
+
+                <template v-if="paymentType === 'deposit'">
+                  <div
+                    v-if="singleModeDepositPerSlot.length > 1"
+                    class="space-y-1.5 rounded-xl bg-neutral-50 px-3 py-3"
+                  >
+                    <p class="text-xs font-medium text-neutral-500">
+                      {{ t("depositPerSessionBreakdown") }}
+                    </p>
+                    <div
+                      v-for="(dep, idx) in singleModeDepositPerSlot"
+                      :key="idx"
+                      class="flex justify-between text-sm"
+                    >
+                      <span class="text-neutral-600">
+                        {{ t("sessionNumber", { n: idx + 1 }) }}
+                        <span class="text-xs text-neutral-400">
+                          ({{
+                            (confirmedSlots.length > 0
+                              ? confirmedSlots
+                              : selectedSlots)[idx]?.start
+                          }}-{{
+                            (confirmedSlots.length > 0
+                              ? confirmedSlots
+                              : selectedSlots)[idx]?.end
+                          }})
+                        </span>
+                      </span>
+                      <span class="font-medium text-neutral-700">
+                        RM{{ formatPriceWhole(dep) }}
+                      </span>
+                    </div>
+                    <div
+                      class="mt-1.5 border-t border-neutral-200 pt-1.5"
+                    >
+                      <div class="flex justify-between text-sm">
+                        <span class="font-medium text-neutral-600">{{
+                          t("depositPayNow")
+                        }}</span>
+                        <span class="font-medium text-neutral-900">
+                          RM{{ formatPriceWhole(effectiveDepositAmount) }}
+                        </span>
                       </div>
-                      <template v-else>
-                        <div class="flex justify-between text-sm">
-                          <span class="text-gray-600">{{
-                            t("depositPayNow")
-                          }}</span>
-                          <span class="font-medium text-gray-900"
-                            >RM{{
-                              formatPriceWhole(effectiveDepositAmount)
-                            }}</span
-                          >
-                        </div>
-                      </template>
-                      <p
-                        class="text-xs text-gray-500 -mt-0.5 pl-0 pr-2 text-right"
-                      >
+                      <p class="mt-1 text-xs text-neutral-500">
                         {{
-                          t(depositExplanation.key, depositExplanation.params)
+                          t(
+                            depositExplanation.key,
+                            depositExplanation.params,
+                          )
                         }}
                         <template
                           v-if="
@@ -6661,49 +8072,70 @@ watch(
                           · {{ t("depositDiscountNote") }}
                         </template>
                       </p>
-                      <div class="flex justify-between text-sm">
-                        <span class="text-gray-600">{{
-                          t("balancePayAtStudio")
-                        }}</span>
-                        <span class="font-medium text-gray-700"
-                          >RM{{ formatPriceWhole(effectiveBalance) }}</span
-                        >
-                      </div>
-                    </template>
-
-                    <!-- 5. Transaction fee (on_top) -->
-                    <div
-                      v-if="chipFeeToAdd > 0"
-                      class="flex justify-between text-sm"
-                    >
-                      <span class="text-gray-600">{{ t("chipFee") }}</span>
-                      <span class="font-medium text-gray-900">RM1.00</span>
-                    </div>
-
-                    <div class="border-t border-gray-200 pt-3 mt-1">
-                      <!-- Amount to pay now - highlighted -->
-                      <div>
-                        <div class="flex justify-between items-center">
-                          <span
-                            class="text-base font-medium text-gray-900"
-                          >
-                            {{ t("amountToPay") }}
-                          </span>
-                          <span class="text-xl font-semibold tabular-nums text-gray-900">
-                            RM{{ formatPriceWhole(amountToPayNow) }}
-                          </span>
-                        </div>
-                        <p class="mt-1 text-xs leading-relaxed text-gray-500">
-                          {{
-                            paymentType === "deposit"
-                              ? t("amountToPayExplanation")
-                              : t("fullPaymentExplanation")
-                          }}
-                        </p>
-                      </div>
                     </div>
                   </div>
+                  <div v-else>
+                    <div class="flex justify-between text-sm">
+                      <span class="text-neutral-600">{{
+                        t("depositPayNow")
+                      }}</span>
+                      <span class="font-medium text-neutral-900"
+                        >RM{{
+                          formatPriceWhole(effectiveDepositAmount)
+                        }}</span
+                      >
+                    </div>
+                    <p class="mt-1 text-xs text-neutral-500">
+                      {{
+                        t(depositExplanation.key, depositExplanation.params)
+                      }}
+                      <template
+                        v-if="
+                          depositAmount > 0 &&
+                          effectiveDepositAmount < depositAmount
+                        "
+                      >
+                        · {{ t("depositDiscountNote") }}
+                      </template>
+                    </p>
+                  </div>
+                  <div class="flex justify-between text-sm">
+                    <span class="text-neutral-600">{{
+                      t("balancePayAtStudio")
+                    }}</span>
+                    <span class="font-medium text-neutral-700"
+                      >RM{{ formatPriceWhole(effectiveBalance) }}</span
+                    >
+                  </div>
+                </template>
+
+                <div
+                  v-if="chipFeeToAdd > 0"
+                  class="flex justify-between text-sm"
+                >
+                  <span class="text-neutral-600">{{ t("chipFee") }}</span>
+                  <span class="font-medium text-neutral-900">RM1.00</span>
                 </div>
+              </div>
+
+              <div class="bk-summary-amount-footer">
+                <div class="flex items-center justify-between gap-3">
+                  <span class="text-base font-medium text-neutral-900">
+                    {{ t("amountToPay") }}
+                  </span>
+                  <span
+                    class="text-xl font-semibold tabular-nums text-neutral-900"
+                  >
+                    RM{{ formatPriceWhole(amountToPayNow) }}
+                  </span>
+                </div>
+                <p class="mt-1 text-xs leading-relaxed text-neutral-500">
+                  {{
+                    paymentType === "deposit"
+                      ? t("amountToPayExplanation")
+                      : t("fullPaymentExplanation")
+                  }}
+                </p>
               </div>
             </div>
           </div>
@@ -6807,9 +8239,38 @@ watch(
               <span v-else-if="isCreatingHold">
                 {{ t("processing") || "Sila tunggu..." }}
               </span>
-              <span v-else-if="isCartModeEnabled && currentStep === 3">{{
-                t("addToCart") || "Add to Cart"
-              }}</span>
+              <span
+                v-else-if="
+                  isPackageMode &&
+                  currentStep === 3 &&
+                  !isLastPackageTheme &&
+                  applySameDetailsToRemainingSets
+                "
+              >
+                {{ t("packageApplySameAndContinue") }}
+              </span>
+              <span
+                v-else-if="
+                  isPackageMode &&
+                  currentStep === 3 &&
+                  !isLastPackageTheme
+                "
+              >
+                {{
+                  t("packageContinueToSet").replace(
+                    "{n}",
+                    String(currentSequenceIndex + 2),
+                  )
+                }}
+              </span>
+              <span
+                v-else-if="
+                  isCartModeEnabled &&
+                  currentStep === 3 &&
+                  (!isPackageMode || isLastPackageTheme)
+                "
+                >{{ t("addToCart") || "Add to Cart" }}</span
+              >
               <span v-else-if="isCartModeEnabled && currentStep === 7">
                 {{ t("pay") || "Bayar" }} RM{{
                   formatPriceWhole(amountToPayNow)
@@ -6823,7 +8284,10 @@ watch(
               <span v-else>{{ t("next") }}</span>
               <Plus
                 v-if="
-                  isCartModeEnabled && currentStep === 3 && !isProcessingPayment
+                  isCartModeEnabled &&
+                  currentStep === 3 &&
+                  (!isPackageMode || isLastPackageTheme) &&
+                  !isProcessingPayment
                 "
                 class="w-3.5 h-3.5 sm:w-4 sm:h-4"
               />
@@ -6880,12 +8344,84 @@ watch(
                 class="mb-2 border-b border-gray-100 pb-2 last:mb-0 last:border-0 last:pb-0"
               >
                 <div class="font-medium text-gray-900">
-                  {{ item.theme.name }}
+                  <template v-if="item.packageId">
+                    {{
+                      studioStore.packages.find((p) => p.id === item.packageId)
+                        ?.name || t("packages")
+                    }}
+                    <span class="font-normal text-gray-500">
+                      · {{ item.packageSequence }}. {{ item.theme.name }}
+                    </span>
+                  </template>
+                  <template v-else>
+                    {{ item.theme.name }}
+                  </template>
                 </div>
                 <div class="text-xs text-gray-500 mt-0.5">
-                  {{ formatDate(item.date) }} • {{ item.slot.start }} -
+                  {{ formatDate(item.date) }} · {{ item.slot.start }} -
                   {{ item.slot.end }}
                 </div>
+              </div>
+            </template>
+
+            <!-- Package wizard recovery -->
+            <template v-else-if="recoveryState.packageState?.packageId">
+              <div>
+                <span class="text-gray-500">{{ t("packages") }}:</span>
+                {{ recoveryState.packageState.packageName }}
+              </div>
+              <div
+                v-if="
+                  recoveryState.packageState.orderedThemeIds?.length ||
+                  recoveryState.selectedTheme
+                "
+              >
+                <span class="text-gray-500">{{ t("packageThemeOf") }}:</span>
+                {{
+                  t("packageSetOf")
+                    .replace(
+                      "{n}",
+                      String(
+                        (recoveryState.packageState.currentSequenceIndex || 0) +
+                          1,
+                      ),
+                    )
+                    .replace(
+                      "{m}",
+                      String(
+                        recoveryState.packageState.orderedThemeIds?.length ||
+                          1,
+                      ),
+                    )
+                }}
+                <template v-if="recoveryState.selectedTheme">
+                  · {{ recoveryState.selectedTheme.name }}
+                </template>
+              </div>
+              <div v-if="recoveryState.selectedDate">
+                <span class="text-gray-500">{{ t("date") }}:</span>
+                {{ formatDate(recoveryState.selectedDate) }}
+              </div>
+              <div
+                v-if="
+                  recoveryState.packageState.selectedChain?.chain?.length
+                "
+              >
+                <span class="text-gray-500">{{ t("time") }}:</span>
+                {{
+                  recoveryState.packageState.selectedChain.chain[0]?.startTime
+                }}
+                -
+                {{
+                  recoveryState.packageState.selectedChain.chain[
+                    recoveryState.packageState.selectedChain.chain.length - 1
+                  ]?.endTime
+                }}
+              </div>
+              <div v-else-if="recoveryState.selectedSlot">
+                <span class="text-gray-500">{{ t("time") }}:</span>
+                {{ recoveryState.selectedSlot.start }} -
+                {{ recoveryState.selectedSlot.end }}
               </div>
             </template>
 
@@ -6949,6 +8485,104 @@ watch(
               class="bk-cta-secondary flex-1"
             >
               {{ t("startFresh") }}
+            </button>
+          </div>
+        </div>
+      </div>
+    </Transition>
+
+    <!-- Session Order dialog (same sheet pattern as restore / add-to-cart) -->
+    <Transition
+      enter-active-class="transition duration-300 ease-out"
+      enter-from-class="opacity-0"
+      enter-to-class="opacity-100"
+      leave-active-class="transition duration-200 ease-in"
+      leave-from-class="opacity-100"
+      leave-to-class="opacity-0"
+    >
+      <div
+        v-if="showSessionOrderDrawer && activePackage && canReorderThemes"
+        class="fixed inset-0 z-[99] flex items-end justify-center bg-black/40 p-4 sm:items-center"
+        role="dialog"
+        aria-modal="true"
+        :aria-label="t('packageReorderTitle')"
+        @click.self="closeSessionOrderDrawer"
+      >
+        <div class="w-full max-w-md rounded-2xl bg-white p-6 shadow-xl">
+          <div
+            class="mb-4 flex h-10 w-10 items-center justify-center rounded-full bg-gray-100"
+          >
+            <Layers class="h-5 w-5 text-gray-900" />
+          </div>
+
+          <h3 class="text-lg font-semibold text-gray-900">
+            {{ t("packageReorderTitle") }}
+          </h3>
+          <p class="mt-1 text-sm text-gray-500">
+            {{ t("packageReorderHint") }}
+          </p>
+
+          <p
+            v-if="packageAutoReorderNotice"
+            class="mt-3 rounded-lg bg-amber-50 px-2.5 py-2 text-xs font-medium text-amber-900"
+          >
+            {{ t("packageAutoReordered") }}
+          </p>
+
+          <div
+            class="my-5 max-h-60 space-y-2 overflow-y-auto rounded-lg bg-gray-50 px-3 py-3 text-sm text-gray-700"
+          >
+            <div
+              v-for="(themeId, index) in orderedThemeIds"
+              :key="themeId"
+              class="flex items-center gap-2 border-b border-gray-100 pb-2 last:border-0 last:pb-0"
+            >
+              <span
+                class="flex size-6 shrink-0 items-center justify-center rounded-full bg-white text-[11px] font-semibold tabular-nums text-gray-500 shadow-sm"
+              >
+                {{ index + 1 }}
+              </span>
+              <span class="min-w-0 flex-1 truncate font-medium text-gray-900">
+                {{
+                  packageThemes.find((t) => t.themeId === themeId)?.name ||
+                  themeId
+                }}
+              </span>
+              <button
+                type="button"
+                class="rounded p-1.5 text-gray-400 transition-colors hover:bg-white hover:text-gray-900 disabled:opacity-30"
+                :disabled="index === 0"
+                :aria-label="'Move up'"
+                @click="onMovePackageTheme(index, -1)"
+              >
+                <ChevronUp class="h-4 w-4" />
+              </button>
+              <button
+                type="button"
+                class="rounded p-1.5 text-gray-400 transition-colors hover:bg-white hover:text-gray-900 disabled:opacity-30"
+                :disabled="index === orderedThemeIds.length - 1"
+                :aria-label="'Move down'"
+                @click="onMovePackageTheme(index, 1)"
+              >
+                <ChevronDown class="h-4 w-4" />
+              </button>
+            </div>
+          </div>
+
+          <div class="flex flex-col-reverse gap-2 sm:flex-row">
+            <button
+              type="button"
+              class="bk-cta-secondary flex-1"
+              @click="closeSessionOrderDrawer"
+            >
+              {{ t("cancel") }}
+            </button>
+            <button
+              type="button"
+              class="bk-cta-primary flex-1"
+              @click="confirmSessionOrderDrawer"
+            >
+              {{ t("packageReorderDone") }}
             </button>
           </div>
         </div>
@@ -7095,51 +8729,51 @@ watch(
 }
 
 /* Prose styling for markdown content (terms & conditions) */
-:deep(.prose) {
-  @apply text-sm;
+:deep(.bk-terms-prose) {
+  @apply text-sm text-neutral-700;
 }
 
-:deep(.prose h1) {
-  @apply text-2xl font-bold mt-6 mb-4;
+:deep(.bk-terms-prose h1) {
+  @apply mb-4 mt-5 text-2xl font-bold text-neutral-900 first:mt-0;
 }
 
-:deep(.prose h2) {
-  @apply text-xl font-bold mt-5 mb-3;
+:deep(.bk-terms-prose h2) {
+  @apply mb-3 mt-5 text-xl font-bold text-neutral-900 first:mt-0;
 }
 
-:deep(.prose h3) {
-  @apply text-lg font-semibold mt-4 mb-2;
+:deep(.bk-terms-prose h3) {
+  @apply mb-2 mt-5 text-lg font-semibold text-neutral-900 first:mt-0;
 }
 
-:deep(.prose p) {
-  @apply my-3;
+:deep(.bk-terms-prose p) {
+  @apply my-3 leading-relaxed text-neutral-700;
 }
 
-:deep(.prose ul) {
+:deep(.bk-terms-prose ul) {
   @apply my-3 ml-6 list-disc;
 }
 
-:deep(.prose ol) {
+:deep(.bk-terms-prose ol) {
   @apply my-3 ml-6 list-decimal;
 }
 
-:deep(.prose li) {
-  @apply my-1;
+:deep(.bk-terms-prose li) {
+  @apply my-1 leading-relaxed text-neutral-700;
 }
 
-:deep(.prose strong) {
-  @apply font-semibold;
+:deep(.bk-terms-prose strong) {
+  @apply font-semibold text-neutral-900;
 }
 
-:deep(.prose code) {
-  @apply bg-gray-100 px-1 py-0.5 rounded text-xs;
+:deep(.bk-terms-prose code) {
+  @apply rounded bg-gray-100 px-1 py-0.5 text-xs;
 }
 
-:deep(.prose hr) {
+:deep(.bk-terms-prose hr) {
   @apply my-6 border-gray-200;
 }
 
-:deep(.prose a) {
+:deep(.bk-terms-prose a) {
   @apply text-gray-900 underline;
 }
 </style>

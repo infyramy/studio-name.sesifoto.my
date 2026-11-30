@@ -1,4 +1,5 @@
 import type { Theme } from "@/types";
+import type { PackageSessionDraft } from "./usePackageBookingWizard";
 
 export interface CartHold {
   holdId: string;
@@ -31,6 +32,26 @@ export interface BookingCartItem {
   packageSequence?: number;
 }
 
+export interface BookingPersistedPackageState {
+  packageId: string;
+  packageName: string;
+  bookingGroupId: string | null;
+  currentSequenceIndex: number;
+  completedSessions: PackageSessionDraft[];
+  orderedThemeIds: string[];
+  orderConfirmed: boolean;
+  selectedChain: {
+    startTime: string;
+    chain: Array<{
+      themeId: string;
+      sequence: number;
+      startTime: string;
+      endTime: string;
+      hold?: CartHold;
+    }>;
+  } | null;
+}
+
 export interface BookingPersistedState {
   mode: "cart" | "single";
   sessionId: string;
@@ -54,4 +75,6 @@ export interface BookingPersistedState {
   currentStep: number;
   termsAccepted: boolean;
   savedAt: string;
+  /** Package wizard mid-flow (not only cart package items) */
+  packageState?: BookingPersistedPackageState | null;
 }

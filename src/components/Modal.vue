@@ -71,7 +71,7 @@ const handleBackdropClick = () => {
       >
         <div
           v-if="show"
-          class="w-full max-w-sm rounded-2xl bg-white p-6 shadow-xl"
+          class="w-full max-w-md rounded-2xl bg-white p-6 shadow-xl"
           role="dialog"
           aria-modal="true"
           :aria-label="title"

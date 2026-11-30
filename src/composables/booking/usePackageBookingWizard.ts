@@ -111,6 +111,31 @@ export function usePackageBookingWizard() {
     selectedChain.value = null;
   }
 
+  function hydratePackage(input: {
+    pkg: BookingPackage;
+    bookingGroupId: string | null;
+    currentSequenceIndex: number;
+    completedSessions: PackageSessionDraft[];
+    orderedThemeIds: string[];
+    orderConfirmed: boolean;
+    selectedChain: PackageChainStart | null;
+  }) {
+    activePackage.value = input.pkg;
+    bookingGroupId.value = input.bookingGroupId;
+    currentSequenceIndex.value = input.currentSequenceIndex;
+    completedSessions.value = [...input.completedSessions].sort(
+      (a, b) => a.sequence - b.sequence,
+    );
+    orderedThemeIds.value =
+      input.orderedThemeIds.length > 0
+        ? [...input.orderedThemeIds]
+        : [...input.pkg.themes]
+            .sort((a, b) => a.sequence - b.sequence)
+            .map((t) => t.themeId);
+    orderConfirmed.value = input.orderConfirmed;
+    selectedChain.value = input.selectedChain;
+  }
+
   function moveOrderedTheme(index: number, delta: number) {
     const next = index + delta;
     if (next < 0 || next >= orderedThemeIds.value.length) return;
@@ -195,6 +220,7 @@ export function usePackageBookingWizard() {
     packageProgressLabel,
     startPackage,
     clearPackage,
+    hydratePackage,
     moveOrderedTheme,
     setOrderedThemeIds,
     confirmThemeOrder,

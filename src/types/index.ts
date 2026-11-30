@@ -316,6 +316,10 @@ export interface Booking {
   created_at: string;
   updated_at: string;
   addons: BookingAddon[];
+  package_id?: string | null;
+  package_name?: string | null;
+  package_sequence?: number | null;
+  booking_group_id?: string | null;
 }
 
 export interface BookingAddon {

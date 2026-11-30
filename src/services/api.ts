@@ -321,6 +321,7 @@ export const api = {
   ): Promise<{
     starts: Array<{
       startTime: string;
+      available: boolean;
       chain: Array<{
         themeId: string;
         sequence: number;
@@ -345,6 +346,7 @@ export const api = {
     return {
       starts: (data?.starts || []).map((row: any) => ({
         startTime: row.startTime,
+        available: row.available !== false,
         chain: (row.chain || []).map((seg: any) => ({
           themeId: seg.themeId,
           sequence: seg.sequence,
@@ -807,6 +809,10 @@ export const api = {
           quantity: a.quantity,
           price_at_booking: a.price,
         })) || [],
+      package_id: row.packageId || null,
+      package_name: row.packageName || null,
+      package_sequence: row.packageSequence ?? null,
+      booking_group_id: row.bookingGroupId || null,
     }));
   },
 
