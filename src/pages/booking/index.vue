@@ -3520,8 +3520,29 @@ const nextStep = async () => {
     } else {
       // Single mode: Create booking(s)
       if (isPackageMode.value) {
+        // Continuous: never let buildCurrentPackageDraft overwrite stashed chain
+        // slot times (draft uses confirmedSlot from set 1 with the current sequence).
         const draft = buildCurrentPackageDraft();
-        const sessions = allSessionsIncludingCurrent(draft);
+        if (draft) {
+          const existing = completedSessions.value.find(
+            (s) => s.sequence === draft.sequence,
+          );
+          stashCurrentSession({
+            theme: existing?.theme || draft.theme,
+            sequence: draft.sequence,
+            date: existing?.date || draft.date,
+            slot: existing?.slot || draft.slot,
+            pax: draft.pax,
+            addons: draft.addons,
+            hold: existing?.hold || draft.hold,
+            extrasTotal: draft.extrasTotal,
+          });
+        }
+        const sessions = isContinuousPackage.value
+          ? [...completedSessions.value].sort(
+              (a, b) => a.sequence - b.sequence,
+            )
+          : allSessionsIncludingCurrent(null);
         if (!activePackage.value || sessions.length === 0) return;
 
         isProcessingPayment.value = true;

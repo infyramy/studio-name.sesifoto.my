@@ -811,6 +811,11 @@ export const api = {
         })) || [],
       package_id: row.packageId || null,
       package_name: row.packageName || null,
+      package_timing_mode:
+        row.packageTimingMode === "continuous" ||
+        row.packageTimingMode === "separated"
+          ? row.packageTimingMode
+          : null,
       package_sequence: row.packageSequence ?? null,
       booking_group_id: row.bookingGroupId || null,
     }));
@@ -885,6 +890,28 @@ export const api = {
             quantity: a.quantity,
             price_at_booking: a.price,
           })) || [],
+        package_id: data.packageId || null,
+        package_name: data.packageName || null,
+        package_timing_mode:
+          data.packageTimingMode === "continuous" ||
+          data.packageTimingMode === "separated"
+            ? data.packageTimingMode
+            : null,
+        package_sequence: data.packageSequence ?? null,
+        booking_group_id: data.bookingGroupId || null,
+        package_sessions: Array.isArray(data.packageSessions)
+          ? data.packageSessions.map((session: any) => ({
+              id: session.id,
+              booking_number: session.bookingNumber,
+              theme_name: session.themeName,
+              booking_date: session.bookingDate,
+              start_time: session.startTime,
+              end_time: session.endTime,
+              package_sequence: session.packageSequence,
+              payment_status: session.paymentStatus,
+              total_amount: session.totalAmount,
+            }))
+          : null,
       };
     } catch {
       return null;

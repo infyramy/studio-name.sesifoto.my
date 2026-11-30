@@ -457,7 +457,20 @@ const getWhatsAppUrl = computed(() => {
             <Calendar class="h-5 w-5" />
           </div>
           <div class="min-w-0 flex-1">
-            <p class="truncate text-base font-medium text-gray-900">
+            <p
+              v-if="foundBooking.package_name"
+              class="truncate text-base font-medium text-gray-900"
+            >
+              {{ foundBooking.package_name }}
+            </p>
+            <p
+              class="truncate"
+              :class="
+                foundBooking.package_name
+                  ? 'text-sm text-gray-500'
+                  : 'text-base font-medium text-gray-900'
+              "
+            >
               {{ foundBooking.theme?.name }}
             </p>
             <p class="truncate text-sm text-gray-500">
@@ -466,7 +479,42 @@ const getWhatsAppUrl = computed(() => {
           </div>
         </section>
 
-        <dl class="divide-y divide-gray-100 border-y border-gray-100">
+        <section
+          v-if="foundBooking.package_sessions?.length"
+          class="space-y-2 border-b border-gray-100 pb-4"
+        >
+          <p class="text-xs font-medium uppercase tracking-wide text-gray-500">
+            {{ t("packages") }}
+          </p>
+          <div
+            v-for="(session, index) in foundBooking.package_sessions"
+            :key="session.id"
+            class="rounded-lg border border-gray-100 px-3 py-2"
+          >
+            <p class="text-xs text-gray-500">
+              {{
+                t("packageSetOf")
+                  .replace("{n}", String(session.package_sequence || index + 1))
+                  .replace(
+                    "{m}",
+                    String(foundBooking.package_sessions.length),
+                  )
+              }}
+            </p>
+            <p class="text-sm font-medium text-gray-900">
+              {{ session.theme_name }}
+            </p>
+            <p class="text-xs text-gray-500">
+              {{ session.booking_date }} · {{ session.start_time }} -
+              {{ session.end_time }}
+            </p>
+          </div>
+        </section>
+
+        <dl
+          v-else
+          class="divide-y divide-gray-100 border-y border-gray-100"
+        >
           <div class="flex items-center gap-3 py-3">
             <Calendar class="h-4 w-4 shrink-0 text-gray-400" />
             <div class="min-w-0 flex-1">

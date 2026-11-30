@@ -318,8 +318,20 @@ export interface Booking {
   addons: BookingAddon[];
   package_id?: string | null;
   package_name?: string | null;
+  package_timing_mode?: "separated" | "continuous" | null;
   package_sequence?: number | null;
   booking_group_id?: string | null;
+  package_sessions?: Array<{
+    id: string;
+    booking_number: string;
+    theme_name: string;
+    booking_date: string;
+    start_time: string;
+    end_time: string;
+    package_sequence: number | null;
+    payment_status: string;
+    total_amount: number;
+  }> | null;
 }
 
 export interface BookingAddon {

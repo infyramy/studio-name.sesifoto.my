@@ -324,6 +324,9 @@ export const translationsBM: Translations = {
   contactStudio: "Hubungi Studio",
   downloadReceipt: "Muat Turun Resit",
   addToCalendar: "Tambah ke Kalendar",
+  copyAllIds: "Salin Semua ID",
+  whatsappStudio: "WhatsApp Studio",
+  payAtStudio: "Bayar di Studio",
   backToHome: "Kembali ke Laman Utama",
   bookingConfirmationPending:
     "Studio akan mengesahkan tempahan anda dalam masa 24 jam",
@@ -358,6 +361,8 @@ export const translationsBM: Translations = {
   cancelled: "Dibatalkan",
   completed: "Selesai",
   depositPaid: "Deposit Dibayar",
+  balanceDueAtStudio: "Baki Bayar di Studio",
+  extraPaxCount: "Pax Tambahan ({n} pax)",
   fullPayment: "Bayaran Penuh",
   paymentPending: "Bayaran Tertunda",
 
@@ -840,6 +845,9 @@ export const translationsEN: Translations = {
   contactStudio: "Contact Studio",
   downloadReceipt: "Download Receipt",
   addToCalendar: "Add to Calendar",
+  copyAllIds: "Copy All IDs",
+  whatsappStudio: "WhatsApp Studio",
+  payAtStudio: "Pay at Studio",
   backToHome: "Back to Home",
   bookingConfirmationPending:
     "Studio will confirm your booking within 24 hours",
@@ -874,6 +882,8 @@ export const translationsEN: Translations = {
   cancelled: "Cancelled",
   completed: "Completed",
   depositPaid: "Deposit Paid",
+  balanceDueAtStudio: "Balance Due at Studio",
+  extraPaxCount: "Extra Pax ({n} pax)",
   fullPayment: "Full Payment",
   paymentPending: "Payment Pending",
 

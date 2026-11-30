@@ -310,6 +310,9 @@ export type TranslationKey =
   | "contactStudio"
   | "downloadReceipt"
   | "addToCalendar"
+  | "copyAllIds"
+  | "whatsappStudio"
+  | "payAtStudio"
   | "backToHome"
   | "bookingConfirmationPending"
   | "getDetailsInWhatsApp"
@@ -341,6 +344,8 @@ export type TranslationKey =
   | "cancelled"
   | "completed"
   | "depositPaid"
+  | "balanceDueAtStudio"
+  | "extraPaxCount"
   | "fullPayment"
   | "paymentPending"
 
