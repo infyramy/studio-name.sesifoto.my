@@ -105,6 +105,16 @@ const transformTheme = (data: any): Theme => ({
   use_custom_availability: data.useCustomAvailability || false,
   available_start_date: data.availableStartDate,
   available_end_date: data.availableEndDate,
+  duration_options: Array.isArray(data.durationOptions)
+    ? data.durationOptions.map((o: any) => ({
+        id: o.id,
+        duration_minutes: o.durationMinutes,
+        base_price: Number(o.basePrice),
+        sort_order: o.sortOrder ?? 0,
+        is_default: Boolean(o.isDefault),
+      }))
+    : undefined,
+  timing_group_id: data.timingGroupId ?? null,
 });
 
 const transformAddon = (data: any): Addon => ({
@@ -487,10 +497,16 @@ export const api = {
     themeId: string,
     startDate: string,
     endDate: string,
+    durationOptionId?: string,
   ): Promise<DateSlotInfo[]> {
     const slug = getStudioSlug();
     const data = await apiFetch(`/public/studio/${slug}/available-dates`, {
-      query: { themeId, startDate, endDate },
+      query: {
+        themeId,
+        startDate,
+        endDate,
+        ...(durationOptionId ? { durationOptionId } : {}),
+      },
     });
     return data.map(transformDateSlotInfo);
   },
@@ -500,6 +516,7 @@ export const api = {
     themeId: string,
     date: string,
     sessionId?: string,
+    durationOptionId?: string,
   ): Promise<TimeSlot[]> {
     const slug = getStudioSlug();
     const data = await apiFetch(
@@ -508,6 +525,7 @@ export const api = {
         query: {
           date,
           ...(sessionId ? { sessionId } : {}),
+          ...(durationOptionId ? { durationOptionId } : {}),
         },
       },
     );
@@ -586,6 +604,9 @@ export const api = {
         discountAmount: request.discount_amount,
         sessionId: request.session_id,
         referralCode: referralCode,
+        ...(request.duration_option_id
+          ? { durationOptionId: request.duration_option_id }
+          : {}),
       },
     });
 
@@ -657,6 +678,9 @@ export const api = {
             addonId: a.addon_id,
             quantity: a.quantity,
           })),
+          ...(item.duration_option_id
+            ? { durationOptionId: item.duration_option_id }
+            : {}),
         })),
       },
     });
@@ -1095,7 +1119,15 @@ export const getAvailableTimeSlots = (
   themeId: string,
   date: string,
   sessionId?: string,
-) => api.getAvailableTimeSlots(studioId, themeId, date, sessionId);
+  durationOptionId?: string,
+) =>
+  api.getAvailableTimeSlots(
+    studioId,
+    themeId,
+    date,
+    sessionId,
+    durationOptionId,
+  );
 export const getBookingById = async (
   bookingNumber: string,
 ): Promise<Booking> => {

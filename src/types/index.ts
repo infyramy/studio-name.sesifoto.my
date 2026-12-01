@@ -82,6 +82,14 @@ export interface BookingPackage {
   themes: BookingPackageTheme[];
 }
 
+export interface ThemeDurationOption {
+  id: string;
+  duration_minutes: number;
+  base_price: number;
+  sort_order: number;
+  is_default: boolean;
+}
+
 // Theme Types
 export interface Theme {
   id: string;
@@ -108,6 +116,8 @@ export interface Theme {
   use_custom_availability?: boolean; // Whether theme uses custom availability
   available_start_date?: string; // YYYY-MM-DD - Theme availability start date
   available_end_date?: string; // YYYY-MM-DD - Theme availability end date
+  duration_options?: ThemeDurationOption[];
+  timing_group_id?: string | null;
 }
 
 // Working Hours Types
@@ -248,6 +258,7 @@ export interface BookingRequest {
   coupon_code?: string;
   discount_amount?: number;
   session_id?: string; // Browser session ID (for excluding own slot holds)
+  duration_option_id?: string;
 }
 
 export interface SelectedAddon {
@@ -268,6 +279,7 @@ export interface BatchBookingItem {
   /** Item subtotal in sen (for coupon partial-apply on backend) */
   subtotal?: number;
   package_sequence?: number;
+  duration_option_id?: string;
 }
 
 export interface BatchBookingRequest {

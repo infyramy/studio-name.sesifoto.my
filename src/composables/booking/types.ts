@@ -30,6 +30,7 @@ export interface BookingCartItem {
   packageId?: string;
   bookingGroupId?: string;
   packageSequence?: number;
+  durationOptionId?: string;
 }
 
 export interface BookingPersistedPackageState {
@@ -57,6 +58,7 @@ export interface BookingPersistedState {
   sessionId: string;
   studioSlug: string;
   selectedTheme: Theme | null;
+  selectedDurationOptionId: string | null;
   selectedDate: string | null;
   selectedSlot: any;
   selectedSlots: any[];

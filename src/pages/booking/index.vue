@@ -264,6 +264,7 @@ onMounted(async () => {
     const match = studioStore.themes.find((th) => th.id === themeQuery);
     if (match) {
       selectedTheme.value = match;
+      selectedDurationOptionId.value = defaultDurationOptionIdForTheme(match);
       currentStep.value = 2;
     }
   }
@@ -425,6 +426,12 @@ async function restoreBookingState(state: any) {
     if (!restoredPackage && state.selectedTheme) {
       selectedTheme.value = state.selectedTheme;
     }
+    if (state.selectedDurationOptionId) {
+      selectedDurationOptionId.value = state.selectedDurationOptionId;
+    } else if (selectedTheme.value) {
+      selectedDurationOptionId.value =
+        defaultDurationOptionIdForTheme(selectedTheme.value);
+    }
     if (selectedTheme.value) {
       fetchAvailableDates();
     }
@@ -527,12 +534,7 @@ async function restoreBookingState(state: any) {
         if (selectedTheme.value && studioStore.studio && selectedDate.value) {
           loadingSlots.value = true;
           try {
-            const slots = await api.getAvailableTimeSlots(
-              studioStore.studio.id,
-              selectedTheme.value.id,
-              selectedDate.value,
-              getSessionId(),
-            );
+            const slots = await loadTimeSlotsForDate(selectedDate.value);
             timeSlots.value = processTimeSlots(slots, selectedDate.value);
           } catch (err) {
             console.error("Failed to load time slots:", err);
@@ -570,12 +572,7 @@ async function restoreBookingState(state: any) {
         if (selectedTheme.value && studioStore.studio && selectedDate.value) {
           loadingSlots.value = true;
           try {
-            const slots = await api.getAvailableTimeSlots(
-              studioStore.studio.id,
-              selectedTheme.value.id,
-              selectedDate.value,
-              getSessionId(),
-            );
+            const slots = await loadTimeSlotsForDate(selectedDate.value);
             timeSlots.value = processTimeSlots(slots, selectedDate.value);
           } catch (err) {
             console.error("Failed to load time slots:", err);
@@ -610,12 +607,7 @@ async function restoreBookingState(state: any) {
       if (selectedTheme.value && studioStore.studio && selectedDate.value) {
         loadingSlots.value = true;
         try {
-          const slots = await api.getAvailableTimeSlots(
-            studioStore.studio.id,
-            selectedTheme.value.id,
-            selectedDate.value,
-            getSessionId(),
-          );
+          const slots = await loadTimeSlotsForDate(selectedDate.value);
           timeSlots.value = processTimeSlots(slots, selectedDate.value);
         } catch (err) {
           console.error("Failed to load time slots:", err);
@@ -639,12 +631,7 @@ async function restoreBookingState(state: any) {
       if (selectedTheme.value && studioStore.studio && selectedDate.value) {
         loadingSlots.value = true;
         try {
-          const slots = await api.getAvailableTimeSlots(
-            studioStore.studio.id,
-            selectedTheme.value.id,
-            selectedDate.value,
-            getSessionId(),
-          );
+          const slots = await loadTimeSlotsForDate(selectedDate.value);
           timeSlots.value = processTimeSlots(slots, selectedDate.value);
         } catch (err) {
           console.error("Failed to load time slots:", err);
@@ -668,12 +655,7 @@ async function restoreBookingState(state: any) {
       if (selectedTheme.value && studioStore.studio && selectedDate.value) {
         loadingSlots.value = true;
         try {
-          const slots = await api.getAvailableTimeSlots(
-            studioStore.studio.id,
-            selectedTheme.value.id,
-            selectedDate.value,
-            getSessionId(),
-          );
+          const slots = await loadTimeSlotsForDate(selectedDate.value);
           timeSlots.value = processTimeSlots(slots, selectedDate.value);
         } catch (err) {
           console.error("Failed to load time slots:", err);
@@ -837,6 +819,92 @@ const steps = computed(() => {
 
 // Data Selections
 const selectedTheme = ref<Theme | null>(null);
+const selectedDurationOptionId = ref<string | null>(null);
+
+function defaultDurationOptionIdForTheme(theme: Theme): string | null {
+  const opts = theme.duration_options;
+  if (!opts?.length) return null;
+  return opts.find((o) => o.is_default)?.id ?? opts[0]?.id ?? null;
+}
+
+function resolveAvailabilityDurationOptionId(theme?: Theme | null): string | undefined {
+  if (isPackageMode.value) return undefined;
+  const t = theme ?? selectedTheme.value;
+  const opts = t?.duration_options;
+  if (!opts?.length) return undefined;
+  if (opts.length === 1) return opts[0].id;
+  const picked =
+    selectedDurationOptionId.value &&
+    opts.some((o) => o.id === selectedDurationOptionId.value)
+      ? selectedDurationOptionId.value
+      : defaultDurationOptionIdForTheme(t!);
+  return picked ?? undefined;
+}
+
+const activeDurationOptions = computed(() => {
+  const opts = selectedTheme.value?.duration_options;
+  if (!opts?.length) return [];
+  return [...opts].sort((a, b) => a.sort_order - b.sort_order);
+});
+
+const showDurationOptionPicker = computed(
+  () => !isPackageMode.value && activeDurationOptions.value.length > 1,
+);
+
+const selectedDurationOption = computed(() => {
+  const opts = selectedTheme.value?.duration_options;
+  if (!opts?.length) return null;
+  if (
+    selectedDurationOptionId.value &&
+    opts.some((o) => o.id === selectedDurationOptionId.value)
+  ) {
+    return opts.find((o) => o.id === selectedDurationOptionId.value) ?? null;
+  }
+  return opts.find((o) => o.is_default) ?? opts[0] ?? null;
+});
+
+const themeDisplayBasePrice = computed(
+  () =>
+    selectedDurationOption.value?.base_price ??
+    selectedTheme.value?.base_price ??
+    0,
+);
+
+const themeDisplayDurationMinutes = computed(
+  () =>
+    selectedDurationOption.value?.duration_minutes ??
+    selectedTheme.value?.duration_minutes ??
+    0,
+);
+
+function clearDateAndSlotSelection() {
+  selectedDate.value = null;
+  selectedSlot.value = null;
+  selectedSlots.value = [];
+  confirmedSlot.value = null;
+  confirmedSlots.value = [];
+  setSelectedChain(null);
+  continuousChainStarts.value = [];
+  timeSlots.value = [];
+}
+
+async function selectDurationOption(optionId: string) {
+  if (selectedDurationOptionId.value === optionId) return;
+  selectedDurationOptionId.value = optionId;
+  clearDateAndSlotSelection();
+  await fetchAvailableDates();
+}
+
+async function loadTimeSlotsForDate(dateStr: string) {
+  if (!selectedTheme.value || !studioStore.studio) return [];
+  return api.getAvailableTimeSlots(
+    studioStore.studio.id,
+    selectedTheme.value.id,
+    dateStr,
+    getSessionId(),
+    resolveAvailabilityDurationOptionId(),
+  );
+}
 const selectedDate = ref<string | null>(null);
 const selectedSlot = ref<any | null>(null);
 const selectedSlots = ref<any[]>([]); // Multi-slot mode: array of selected slots
@@ -1460,6 +1528,7 @@ async function fetchAvailableDates() {
       selectedTheme.value.id,
       startDateStr,
       endDateStr,
+      resolveAvailabilityDurationOptionId(),
     );
 
     // Transform backend response to frontend format
@@ -1526,6 +1595,7 @@ const selectTheme = (theme: Theme) => {
   packageDetailsTemplate.value = null;
   showSessionOrderDrawer.value = false;
   selectedTheme.value = theme;
+  selectedDurationOptionId.value = defaultDurationOptionIdForTheme(theme);
   paxCount.value = theme.base_pax; // Reset/Set to base pax
   selectedDate.value = null; // Reset date
   selectedSlot.value = null; // Reset slot
@@ -2027,11 +2097,19 @@ const processTimeSlots = (slots: any[], dateStr: string) => {
   const currentHour = today.getHours();
   const currentMinute = today.getMinutes();
 
-  // Get cart items for the same theme and date to check for overlap
-  const cartItemsForThemeAndDate = cart.value.filter(
-    (item) =>
-      item.theme.id === selectedTheme.value?.id && item.date === dateStr,
-  );
+  const selectedTimingGroupId = selectedTheme.value?.timing_group_id ?? null;
+  const cartItemsForThemeAndDate = cart.value.filter((item) => {
+    if (item.date !== dateStr) return false;
+    if (item.theme.id === selectedTheme.value?.id) return true;
+    if (
+      selectedTimingGroupId &&
+      item.theme.timing_group_id &&
+      item.theme.timing_group_id === selectedTimingGroupId
+    ) {
+      return true;
+    }
+    return false;
+  });
 
   return slots.map((slot, index) => {
     // Regular slots use status; continuous chain starts use available: true
@@ -2133,12 +2211,7 @@ const selectDate = async (dateStr: string) => {
           dateStr,
         );
       } else {
-        const slots = await api.getAvailableTimeSlots(
-          studioStore.studio.id,
-          selectedTheme.value.id,
-          dateStr,
-          getSessionId(),
-        );
+        const slots = await loadTimeSlotsForDate(dateStr);
         timeSlots.value = processTimeSlots(slots, dateStr);
       }
     } catch (error) {
@@ -2455,10 +2528,10 @@ function slotChipDurationLabel(slot: any): string | null {
     const mins = Math.max(0, timeToMinutes(endRaw) - timeToMinutes(startRaw));
     if (mins > 0) return t("minsTotal").replace("{n}", String(mins));
   }
-  if (selectedTheme.value?.duration_minutes) {
+  if (themeDisplayDurationMinutes.value) {
     return t("minsTotal").replace(
       "{n}",
-      String(selectedTheme.value.duration_minutes),
+      String(themeDisplayDurationMinutes.value),
     );
   }
   return slot.end ? String(slot.end) : null;
@@ -2844,11 +2917,15 @@ const addToCart = async () => {
       }
 
       // Use the slot price (already includes special pricing from backend)
-      let sessionPrice = slot?.price || selectedTheme.value.base_price;
+      let sessionPrice =
+        slot?.price ??
+        selectedDurationOption.value?.base_price ??
+        selectedTheme.value.base_price;
 
       const itemTotal = sessionPrice + extraPaxCost + addonsTotal;
 
       const dateInfo = selectedDateInfo.value;
+      const durationOptionId = resolveAvailabilityDurationOptionId();
 
       const cartItem = {
         id: Date.now().toString() + "-" + slot.id,
@@ -2858,6 +2935,7 @@ const addToCart = async () => {
         pax: paxCount.value,
         addons: addonsForItem,
         total: itemTotal,
+        durationOptionId,
         dateInfo: dateInfo,
         hold: hold,
         specialPricing:
@@ -2879,6 +2957,7 @@ const addToCart = async () => {
 
     // Reset selection for next item
     selectedTheme.value = null;
+    selectedDurationOptionId.value = null;
     selectedDate.value = null;
     selectedSlot.value = null;
     selectedSlots.value = [];
@@ -3301,12 +3380,7 @@ const nextStep = async () => {
             ) {
               loadingSlots.value = true;
               try {
-                const slots = await api.getAvailableTimeSlots(
-                  studioStore.studio.id,
-                  selectedTheme.value.id,
-                  selectedDate.value,
-                  getSessionId(),
-                );
+                const slots = await loadTimeSlotsForDate(selectedDate.value);
                 timeSlots.value = processTimeSlots(slots, selectedDate.value);
               } catch (err) {
                 console.error("Failed to load time slots:", err);
@@ -3330,12 +3404,7 @@ const nextStep = async () => {
             ) {
               loadingSlots.value = true;
               try {
-                const slots = await api.getAvailableTimeSlots(
-                  studioStore.studio.id,
-                  selectedTheme.value.id,
-                  selectedDate.value,
-                  getSessionId(),
-                );
+                const slots = await loadTimeSlotsForDate(selectedDate.value);
                 timeSlots.value = processTimeSlots(slots, selectedDate.value);
               } catch (err) {
                 console.error("Failed to load time slots:", err);
@@ -3401,12 +3470,7 @@ const nextStep = async () => {
           if (selectedTheme.value && studioStore.studio && selectedDate.value) {
             loadingSlots.value = true;
             try {
-              const slots = await api.getAvailableTimeSlots(
-                studioStore.studio.id,
-                selectedTheme.value.id,
-                selectedDate.value,
-                getSessionId(),
-              );
+              const slots = await loadTimeSlotsForDate(selectedDate.value);
               timeSlots.value = processTimeSlots(slots, selectedDate.value);
             } catch (err) {
               console.error("Failed to load time slots:", err);
@@ -3427,12 +3491,7 @@ const nextStep = async () => {
           if (selectedTheme.value && studioStore.studio && selectedDate.value) {
             loadingSlots.value = true;
             try {
-              const slots = await api.getAvailableTimeSlots(
-                studioStore.studio.id,
-                selectedTheme.value.id,
-                selectedDate.value,
-                getSessionId(),
-              );
+              const slots = await loadTimeSlotsForDate(selectedDate.value);
               timeSlots.value = processTimeSlots(slots, selectedDate.value);
             } catch (err) {
               console.error("Failed to load time slots:", err);
@@ -3643,6 +3702,10 @@ const nextStep = async () => {
               package_sequence: isPurePackageCart
                 ? item.packageSequence
                 : undefined,
+              duration_option_id:
+                !isPurePackageCart && item.durationOptionId
+                  ? item.durationOptionId
+                  : undefined,
             };
           }),
         };
@@ -3898,6 +3961,7 @@ const nextStep = async () => {
             // Calculate proportional discount for this item
             const itemDiscount = calculateProportionalDiscount(i);
 
+            const durationOptionId = resolveAvailabilityDurationOptionId();
             return {
               theme_id: selectedTheme.value.id,
               booking_date: selectedDate.value,
@@ -3909,6 +3973,7 @@ const nextStep = async () => {
               discount_amount: itemDiscount > 0 ? itemDiscount : undefined,
               subtotal: slotSubtotal,
               referral_code: getReferralCode(),
+              duration_option_id: durationOptionId,
             };
           }),
         };
@@ -4154,12 +4219,15 @@ const currentItemTotal = computed(() => {
   // If the selected slot has a price from the backend, use that
   // Otherwise fall back to theme base_price
   let sessionPrice =
-    selectedSlot.value?.price ?? selectedTheme.value.base_price;
+    selectedSlot.value?.price ??
+    selectedDurationOption.value?.base_price ??
+    selectedTheme.value.base_price;
 
   // Safeguard: when chip fee is absorbed, if slot price is exactly theme base + 100
   // (single slot, no addons, no extra pax), treat as theme base so we don't show
   // a spurious RM1 that isn't being charged (avoids RM49 theme showing RM50).
-  const base = selectedTheme.value.base_price;
+  const base =
+    selectedDurationOption.value?.base_price ?? selectedTheme.value.base_price;
   const chipAbsorbed =
     studioStore.websiteSettings?.chipFeeMode != null &&
     String(studioStore.websiteSettings.chipFeeMode).toLowerCase() ===
@@ -5069,6 +5137,7 @@ const specialDateCalloutLines = computed(() => {
 watch(
   [
     selectedTheme,
+    selectedDurationOptionId,
     selectedDate,
     selectedSlot,
     selectedSlots,
@@ -5108,6 +5177,7 @@ watch(
       sessionId: getSessionId(),
       studioSlug: studioStore.studio.slug,
       selectedTheme: selectedTheme.value,
+      selectedDurationOptionId: selectedDurationOptionId.value,
       selectedDate: selectedDate.value,
       selectedSlot: selectedSlot.value,
       selectedSlots: selectedSlots.value,
@@ -5641,6 +5711,40 @@ watch(
 
           <!-- Step 2: Date & Time -->
           <div v-else-if="currentStep === 2" :key="2" class="space-y-8">
+            <section
+              v-if="showDurationOptionPicker"
+              class="space-y-3"
+            >
+              <h2 class="bk-title text-sm">
+                {{ t("duration") }}
+              </h2>
+              <div class="flex flex-wrap gap-2">
+                <button
+                  v-for="opt in activeDurationOptions"
+                  :key="opt.id"
+                  type="button"
+                  :aria-pressed="
+                    selectedDurationOption?.id === opt.id ? 'true' : 'false'
+                  "
+                  class="bk-slot-chip !min-h-0 !flex-row gap-1.5 px-3 py-2 text-xs sm:text-sm"
+                  :class="
+                    selectedDurationOption?.id === opt.id
+                      ? 'bk-slot-chip--selected'
+                      : 'bk-slot-chip--idle'
+                  "
+                  @click="selectDurationOption(opt.id)"
+                >
+                  <span
+                    >{{ opt.duration_minutes }} {{ t("minutes") }}</span
+                  >
+                  <span aria-hidden="true">·</span>
+                  <span class="tabular-nums"
+                    >RM{{ formatPriceWhole(opt.base_price) }}</span
+                  >
+                </button>
+              </div>
+            </section>
+
             <section class="space-y-4">
               <div class="flex items-start justify-between gap-3">
                 <div class="min-w-0">
@@ -7842,9 +7946,7 @@ watch(
                       <span
                         class="shrink-0 text-[15px] font-semibold tabular-nums sm:text-base"
                       >
-                        RM{{
-                          formatPriceWhole(selectedTheme?.base_price || 0)
-                        }}
+                        RM{{ formatPriceWhole(themeDisplayBasePrice) }}
                       </span>
                     </div>
                     <div class="mt-1 space-y-2">

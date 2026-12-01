@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { ref, computed, onMounted, onUnmounted, watch } from "vue";
 import { useRouter } from "vue-router";
+import QRCode from "qrcode";
 import { useStudioStore } from "@/stores/studio";
 import { api } from "@/services/api";
 import { format } from "date-fns";
@@ -17,6 +18,7 @@ import {
   AlertCircle,
   Loader2,
   Receipt,
+  QrCode,
 } from "lucide-vue-next";
 
 const router = useRouter();
@@ -286,10 +288,33 @@ const getPaymentStatusBadge = (status?: string) => {
   }
 };
 
+const bookingQrUrl = ref("");
+
+watch(
+  () => [foundBooking.value?.check_in_token, foundBooking.value?.payment_status],
+  async ([token, paymentStatus]) => {
+    const canShowQr =
+      Boolean(token) &&
+      (paymentStatus === "paid" || paymentStatus === "partially_paid");
+    if (!canShowQr || typeof window === "undefined") {
+      bookingQrUrl.value = "";
+      return;
+    }
+    const checkInUrl = new URL(
+      `https://office.sesifoto.my/studio/bookings/check-in?token=${encodeURIComponent(String(token))}`,
+    ).toString();
+    bookingQrUrl.value = await QRCode.toDataURL(checkInUrl, {
+      margin: 1,
+      width: 220,
+    });
+  },
+);
+
 const reset = () => {
   bookingId.value = "";
   phone.value = "";
   foundBooking.value = null;
+  bookingQrUrl.value = "";
   error.value = "";
 };
 
@@ -716,6 +741,26 @@ const getWhatsAppUrl = computed(() => {
               formatAmount(foundBooking.balance_amount)
             }}</span>
           </div>
+        </section>
+
+        <section
+          v-if="bookingQrUrl"
+          class="space-y-3 rounded-2xl border border-[#E5E0D5] bg-white p-4 text-center"
+        >
+          <h4
+            class="flex items-center justify-center gap-1.5 text-sm font-medium text-gray-900"
+          >
+            <QrCode class="h-4 w-4 text-gray-400" />
+            {{ t("bookingQrCode") }}
+          </h4>
+          <img
+            :src="bookingQrUrl"
+            :alt="t('bookingQrCode')"
+            class="mx-auto h-36 w-36 rounded-lg border border-[#E5E0D5] bg-white p-2"
+          />
+          <p class="text-xs text-gray-500">
+            {{ t("bookingQrCodeDesc") }}
+          </p>
         </section>
 
         <div class="flex flex-col gap-2 pt-2">
