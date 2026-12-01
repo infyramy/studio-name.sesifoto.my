@@ -961,11 +961,28 @@ function packageIncludesLabel(pkg: BookingPackage) {
     .join(" → ");
 }
 
+/**
+ * Continuous wall-clock minutes: sum(durations) + buffers between sets.
+ * Matches API buildContinuousChainOrNull (buffer of theme i applies before i).
+ */
+function continuousPackageWallMinutes(
+  themes: Array<{ durationMinutes?: number; bufferMinutes?: number }>,
+): number {
+  if (!themes.length) return 0;
+  let total = themes[0]?.durationMinutes || 0;
+  for (let i = 1; i < themes.length; i++) {
+    const theme = themes[i]!;
+    total += (theme.bufferMinutes ?? 15) + (theme.durationMinutes || 0);
+  }
+  return total;
+}
+
 function packageTotalDuration(pkg: BookingPackage) {
-  return [...pkg.themes].reduce(
-    (sum, theme) => sum + (theme.durationMinutes || 0),
-    0,
-  );
+  const themes = [...pkg.themes].sort((a, b) => a.sequence - b.sequence);
+  if (pkg.timingMode === "continuous") {
+    return continuousPackageWallMinutes(themes);
+  }
+  return themes.reduce((sum, theme) => sum + (theme.durationMinutes || 0), 0);
 }
 
 const studioLogoUrl = computed(
@@ -980,10 +997,10 @@ const openPackageGallery = (pkg: BookingPackage) => {
   if (!images.length) return;
 
   const themes = [...pkg.themes].sort((a, b) => a.sequence - b.sequence);
-  const totalDuration = themes.reduce(
-    (sum, theme) => sum + (theme.durationMinutes || 0),
-    0,
-  );
+  const totalDuration =
+    pkg.timingMode === "continuous"
+      ? continuousPackageWallMinutes(themes)
+      : themes.reduce((sum, theme) => sum + (theme.durationMinutes || 0), 0);
 
   galleryState.value = {
     show: true,
@@ -2202,9 +2219,8 @@ function mapPackageChainStartsToSlots(
     .filter((mins) => mins > 0);
   const packageWindowMinutes =
     bookableTotals[0] ||
-    packageThemes.value.reduce(
-      (sum, theme) => sum + (theme.durationMinutes || 0),
-      0,
+    continuousPackageWallMinutes(
+      [...packageThemes.value].sort((a, b) => a.sequence - b.sequence),
     );
 
   // FE fallback when API has not remapped yet: break/chain holes snap to
@@ -2391,17 +2407,32 @@ const timingSlotSections = computed(() => {
 });
 
 function continuousSlotTotalLabel(slot: any): string | null {
-  const mins =
-    slot.chainTotalMinutes ||
-    slot.originalSlot?.chainTotalMinutes ||
-    (slot.chain?.chain?.length
-      ? Math.max(
-          0,
-          timeToMinutes(
-            slot.chain.chain[slot.chain.chain.length - 1]?.endTime || "00:00",
-          ) - timeToMinutes(slot.chain.chain[0]?.startTime || "00:00"),
-        )
-      : 0);
+  if (!isContinuousPackage.value) return null;
+
+  // Prefer real chain wall-clock (first start → last end), including buffers.
+  const segs =
+    slot.chain?.chain ||
+    slot.originalSlot?.chain?.chain ||
+    null;
+  let mins = 0;
+  if (Array.isArray(segs) && segs.length >= 2) {
+    const first = segs[0];
+    const last = segs[segs.length - 1];
+    mins = Math.max(
+      0,
+      timeToMinutes(last?.endTime || "00:00") -
+        timeToMinutes(first?.startTime || "00:00"),
+    );
+  }
+  if (!mins) {
+    mins =
+      slot.chainTotalMinutes ||
+      slot.originalSlot?.chainTotalMinutes ||
+      continuousPackageWallMinutes(
+        [...packageThemes.value].sort((a, b) => a.sequence - b.sequence),
+      ) ||
+      0;
+  }
   if (!mins) return null;
   return t("minsTotal").replace("{n}", String(mins));
 }

@@ -295,6 +295,8 @@ export const api = {
         sequence: t.sequence,
         name: t.name,
         durationMinutes: t.durationMinutes,
+        bufferMinutes:
+          typeof t.bufferMinutes === "number" ? t.bufferMinutes : undefined,
         basePax: t.basePax,
         images: Array.isArray(t.images) ? t.images : [],
       }));

@@ -59,6 +59,8 @@ export interface BookingPackageTheme {
   sequence: number;
   name: string;
   durationMinutes: number;
+  /** Buffer before this theme when not first in a continuous chain */
+  bufferMinutes?: number;
   basePax: number;
   images: string[];
 }
