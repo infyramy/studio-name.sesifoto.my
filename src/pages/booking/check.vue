@@ -19,6 +19,9 @@ import {
   Loader2,
   Receipt,
   QrCode,
+  Copy,
+  Check,
+  CalendarPlus,
 } from "lucide-vue-next";
 
 const router = useRouter();
@@ -329,6 +332,109 @@ const getWhatsAppUrl = computed(() => {
   return `https://wa.me/${phoneNum}?text=${message}`;
 });
 
+const copiedBookingNumber = ref(false);
+let copyResetTimer: ReturnType<typeof setTimeout> | null = null;
+
+const copyBookingNumber = async () => {
+  const num = foundBooking.value?.booking_number;
+  if (!num || typeof navigator === "undefined" || !navigator.clipboard) return;
+  try {
+    await navigator.clipboard.writeText(num);
+    copiedBookingNumber.value = true;
+    if (copyResetTimer) clearTimeout(copyResetTimer);
+    copyResetTimer = setTimeout(() => {
+      copiedBookingNumber.value = false;
+    }, 2000);
+  } catch {
+    // Ignore clipboard permission errors
+  }
+};
+
+const pad2 = (n: number) => String(n).padStart(2, "0");
+
+const toIcsDateTime = (dateStr: string, timeStr: string) => {
+  const [y, m, d] = dateStr.split("-").map((part) => parseInt(part || "0", 10));
+  const [hh, mm] = timeStr.split(":").map((part) => parseInt(part || "0", 10));
+  return `${y}${pad2(m || 1)}${pad2(d || 1)}T${pad2(hh || 0)}${pad2(mm || 0)}00`;
+};
+
+const icsEscape = (value: string) =>
+  value
+    .replace(/\\/g, "\\\\")
+    .replace(/;/g, "\\;")
+    .replace(/,/g, "\\,")
+    .replace(/\n/g, "\\n");
+
+const addToCalendar = () => {
+  if (typeof window === "undefined" || !foundBooking.value) return;
+
+  const b = foundBooking.value;
+  const studioName = studioStore.studio?.name || "Studio";
+  const now = new Date();
+  const stamp = `${now.getUTCFullYear()}${pad2(now.getUTCMonth() + 1)}${pad2(now.getUTCDate())}T${pad2(now.getUTCHours())}${pad2(now.getUTCMinutes())}${pad2(now.getUTCSeconds())}Z`;
+
+  const sessions = b.package_sessions?.length
+    ? b.package_sessions
+    : [
+        {
+          id: b.id,
+          theme_name: b.theme?.name || t("booking"),
+          booking_date: b.booking_date,
+          start_time: b.start_time,
+          end_time: b.end_time,
+        },
+      ];
+
+  const events = sessions
+    .map((session: any, index: number) => {
+      const title = b.package_name
+        ? `${b.package_name}: ${session.theme_name || `Set ${index + 1}`}`
+        : `${studioName}: ${session.theme_name || t("booking")}`;
+      const description = [
+        `${t("bookingId")}: ${b.booking_number}`,
+        b.customer_name ? `${t("name")}: ${b.customer_name}` : "",
+      ]
+        .filter(Boolean)
+        .join("\\n");
+      return [
+        "BEGIN:VEVENT",
+        `UID:${session.id || b.id}@sesifoto.my`,
+        `DTSTAMP:${stamp}`,
+        `DTSTART:${toIcsDateTime(session.booking_date, session.start_time)}`,
+        `DTEND:${toIcsDateTime(session.booking_date, session.end_time)}`,
+        `SUMMARY:${icsEscape(title)}`,
+        `DESCRIPTION:${icsEscape(description)}`,
+        `LOCATION:${icsEscape(studioName)}`,
+        "END:VEVENT",
+      ].join("\r\n");
+    })
+    .join("\r\n");
+
+  const ics = [
+    "BEGIN:VCALENDAR",
+    "VERSION:2.0",
+    "PRODID:-//Sesifoto//Booking//EN",
+    "CALSCALE:GREGORIAN",
+    "METHOD:PUBLISH",
+    events,
+    "END:VCALENDAR",
+  ].join("\r\n");
+
+  const blob = new Blob([ics], { type: "text/calendar;charset=utf-8" });
+  const url = URL.createObjectURL(blob);
+  const anchor = document.createElement("a");
+  anchor.href = url;
+  anchor.download = `${b.booking_number || "booking"}.ics`;
+  document.body.appendChild(anchor);
+  anchor.click();
+  document.body.removeChild(anchor);
+  URL.revokeObjectURL(url);
+};
+
+onUnmounted(() => {
+  if (copyResetTimer) clearTimeout(copyResetTimer);
+});
+
 </script>
 
 <template>
@@ -454,292 +560,339 @@ const getWhatsAppUrl = computed(() => {
       </div>
 
       <!-- Result -->
-      <div v-else class="space-y-6 pb-8">
-        <div class="space-y-2">
-          <span
-            class="inline-flex items-center rounded-md px-2 py-0.5 text-xs font-medium capitalize"
-            :class="getStatusBadge(foundBooking.booking_status).class"
-          >
-            {{ getStatusBadge(foundBooking.booking_status).text }}
-          </span>
-          <p class="text-sm text-gray-500">{{ t("bookingId") }}</p>
-          <p class="font-mono text-lg font-medium text-gray-900">
-            {{ foundBooking.booking_number }}
-          </p>
-        </div>
-
-        <section class="flex items-center gap-3 border-y border-gray-100 py-4">
-          <img
-            v-if="foundBooking.theme?.images?.[0]"
-            :src="foundBooking.theme.images[0]"
-            alt=""
-            class="h-14 w-14 shrink-0 rounded-lg object-cover"
-          />
-          <div
-            v-else
-            class="flex h-14 w-14 shrink-0 items-center justify-center rounded-lg bg-gray-100 text-gray-400"
-          >
-            <Calendar class="h-5 w-5" />
-          </div>
-          <div class="min-w-0 flex-1">
-            <p
-              v-if="foundBooking.package_name"
-              class="truncate text-base font-medium text-gray-900"
-            >
-              {{ foundBooking.package_name }}
-            </p>
-            <p
-              class="truncate"
-              :class="
-                foundBooking.package_name
-                  ? 'text-sm text-gray-500'
-                  : 'text-base font-medium text-gray-900'
-              "
-            >
-              {{ foundBooking.theme?.name }}
-            </p>
-            <p class="truncate text-sm text-gray-500">
-              {{ studioStore.studio?.name }}
-            </p>
-          </div>
-        </section>
-
-        <section
-          v-if="foundBooking.package_sessions?.length"
-          class="space-y-2 border-b border-gray-100 pb-4"
-        >
-          <p class="text-xs font-medium uppercase tracking-wide text-gray-500">
-            {{ t("packages") }}
-          </p>
-          <div
-            v-for="(session, index) in foundBooking.package_sessions"
-            :key="session.id"
-            class="rounded-lg border border-gray-100 px-3 py-2"
-          >
-            <p class="text-xs text-gray-500">
-              {{
-                t("packageSetOf")
-                  .replace("{n}", String(session.package_sequence || index + 1))
-                  .replace(
-                    "{m}",
-                    String(foundBooking.package_sessions.length),
-                  )
-              }}
-            </p>
-            <p class="text-sm font-medium text-gray-900">
-              {{ session.theme_name }}
-            </p>
-            <p class="text-xs text-gray-500">
-              {{ session.booking_date }} · {{ session.start_time }} -
-              {{ session.end_time }}
-            </p>
-          </div>
-        </section>
-
-        <dl
-          v-else
-          class="divide-y divide-gray-100 border-y border-gray-100"
-        >
-          <div class="flex items-center gap-3 py-3">
-            <Calendar class="h-4 w-4 shrink-0 text-gray-400" />
-            <div class="min-w-0 flex-1">
-              <dt class="text-xs text-gray-500">{{ t("date") }}</dt>
-              <dd class="text-sm font-medium text-gray-900">
-                {{ formattedDate }}
-              </dd>
-            </div>
-          </div>
-          <div class="flex items-center gap-3 py-3">
-            <Clock class="h-4 w-4 shrink-0 text-gray-400" />
-            <div class="min-w-0 flex-1">
-              <dt class="text-xs text-gray-500">{{ t("time") }}</dt>
-              <dd class="text-sm font-medium text-gray-900">
-                {{ formattedTime }}
-              </dd>
-            </div>
-          </div>
-          <div
-            v-if="foundBooking.pax_count"
-            class="flex items-center gap-3 py-3"
-          >
-            <Users class="h-4 w-4 shrink-0 text-gray-400" />
-            <div class="min-w-0 flex-1">
-              <dt class="text-xs text-gray-500">{{ t("numberOfGuests") }}</dt>
-              <dd class="text-sm font-medium text-gray-900">
-                {{ foundBooking.pax_count }} {{ t("people") }}
-              </dd>
-            </div>
-          </div>
-        </dl>
-
-        <section class="space-y-3">
-          <h3 class="text-sm font-medium text-gray-900">
-            {{ t("customerDetails") || "Customer Details" }}
-          </h3>
-          <dl class="space-y-2 text-sm">
-            <div class="flex justify-between gap-3">
-              <dt class="text-gray-500">{{ t("name") || "Name" }}</dt>
-              <dd class="text-right font-medium text-gray-900">
-                {{ foundBooking.customer_name }}
-              </dd>
-            </div>
-            <div class="flex justify-between gap-3">
-              <dt class="text-gray-500">{{ t("phone") || "Phone" }}</dt>
-              <dd class="text-right font-medium text-gray-900">
-                {{ foundBooking.customer_phone }}
-              </dd>
-            </div>
-            <div
-              v-if="foundBooking.customer_email"
-              class="flex justify-between gap-3"
-            >
-              <dt class="text-gray-500">{{ t("email") || "Email" }}</dt>
-              <dd class="break-all text-right font-medium text-gray-900">
-                {{ foundBooking.customer_email }}
-              </dd>
-            </div>
-          </dl>
-          <p
-            v-if="formattedCreatedDate"
-            class="text-xs text-gray-400"
-          >
-            {{ t("bookedOn") || "Booked on" }}: {{ formattedCreatedDate }}
-          </p>
-        </section>
-
-        <section
-          v-if="foundBooking.total_amount !== undefined"
-          class="space-y-3 border-t border-gray-100 pt-5"
-        >
-          <h3 class="flex items-center gap-2 text-sm font-medium text-gray-900">
-            <Receipt class="h-4 w-4 text-gray-400" />
-            {{ t("paymentSummary") }}
-          </h3>
-
-          <dl class="space-y-2 text-sm">
-            <div class="flex justify-between gap-3">
-              <dt class="text-gray-500">
-                {{ foundBooking.theme?.name }} ({{
-                  foundBooking.theme?.base_pax || 1
-                }}
-                {{ t("people") }})
-              </dt>
-              <dd class="tabular-nums font-medium text-gray-900">
-                {{ formatAmount(foundBooking.base_price) }}
-              </dd>
-            </div>
-
-            <div
-              v-if="
-                foundBooking.extra_pax_fee && foundBooking.extra_pax_fee > 0
-              "
-              class="flex justify-between gap-3"
-            >
-              <dt class="text-gray-500">
-                {{ t("extraPax") }} ({{
-                  foundBooking.pax_count - (foundBooking.theme?.base_pax || 1)
-                }}
-                {{ t("people") }})
-              </dt>
-              <dd class="tabular-nums font-medium text-gray-900">
-                {{ formatAmount(foundBooking.extra_pax_fee) }}
-              </dd>
-            </div>
-
-            <div
-              v-if="
-                foundBooking.special_pricing_applied &&
-                foundBooking.special_pricing_applied !== 0
-              "
-              class="flex justify-between gap-3"
-            >
-              <dt class="text-gray-500">
-                {{
-                  foundBooking.special_pricing_label || t("specialPrice")
-                }}
-              </dt>
-              <dd class="tabular-nums font-medium text-gray-900">
-                {{ foundBooking.special_pricing_applied > 0 ? "+" : ""
-                }}{{ formatAmount(foundBooking.special_pricing_applied) }}
-              </dd>
-            </div>
-
-            <div
-              v-for="addon in foundBooking.addons"
-              :key="addon.addon?.name || addon.name"
-              class="flex justify-between gap-3"
-            >
-              <dt class="text-gray-500">
-                {{ addon.addon?.name || addon.name }} × {{ addon.quantity }}
-              </dt>
-              <dd class="tabular-nums font-medium text-gray-900">
-                {{ formatAmount(addon.price_at_booking || addon.price) }}
-              </dd>
-            </div>
-
-            <div
-              v-if="
-                foundBooking.discount_amount &&
-                foundBooking.discount_amount > 0
-              "
-              class="flex justify-between gap-3 border-t border-gray-100 pt-2"
-            >
-              <dt class="text-green-700">
-                {{ t("discount") }}
-                <span v-if="foundBooking.coupon_code"
-                  >({{ foundBooking.coupon_code }})</span
+      <div v-else class="space-y-4 pb-8">
+        <!-- Card 1: Session & Booking Info -->
+        <section class="space-y-4 rounded-2xl border border-[#E5E0D5] bg-white p-4">
+          <div class="flex items-start justify-between gap-3">
+            <div class="min-w-0 space-y-1">
+              <p class="text-xs text-gray-500">{{ t("bookingId") }}</p>
+              <div class="flex items-center gap-1.5">
+                <p class="tabular-nums font-mono text-lg font-bold text-gray-900">
+                  {{ foundBooking.booking_number }}
+                </p>
+                <button
+                  type="button"
+                  class="inline-flex h-7 w-7 items-center justify-center rounded-md text-gray-400 transition-colors hover:bg-gray-100 hover:text-gray-700"
+                  :aria-label="t('bookingId')"
+                  @click="copyBookingNumber"
                 >
-              </dt>
-              <dd class="tabular-nums font-medium text-green-700">
-                -{{ formatAmount(foundBooking.discount_amount) }}
-              </dd>
+                  <Check
+                    v-if="copiedBookingNumber"
+                    class="h-3.5 w-3.5 text-green-600"
+                  />
+                  <Copy v-else class="h-3.5 w-3.5" />
+                </button>
+              </div>
+              <button
+                type="button"
+                class="inline-flex items-center gap-1.5 text-xs font-medium text-neutral-600 transition-colors hover:text-neutral-900"
+                @click="addToCalendar"
+              >
+                <CalendarPlus class="h-3.5 w-3.5" />
+                <span>{{ t("addToCalendar") }}</span>
+              </button>
             </div>
-          </dl>
-
-          <div class="flex items-center justify-between border-t border-gray-100 pt-3">
-            <span class="text-sm text-gray-500">{{ t("status") }}</span>
             <span
-              :class="[
-                'inline-flex items-center gap-1.5 rounded-md px-2 py-0.5 text-xs font-medium capitalize',
-                getPaymentStatusBadge(foundBooking.payment_status).class,
-              ]"
+              class="inline-flex shrink-0 items-center rounded-full px-2.5 py-1 text-xs font-medium capitalize"
+              :class="getStatusBadge(foundBooking.booking_status).class"
             >
-              {{ getPaymentStatusBadge(foundBooking.payment_status).text }}
+              {{ getStatusBadge(foundBooking.booking_status).text }}
             </span>
           </div>
 
-          <div class="flex justify-between items-baseline">
-            <span class="text-base font-medium text-gray-900">{{
-              t("total")
-            }}</span>
-            <span class="text-lg font-semibold tabular-nums text-gray-900">{{
-              formatAmount(foundBooking.total_amount)
-            }}</span>
+          <div class="flex items-center gap-3 border-t border-gray-100 pt-4">
+            <img
+              v-if="foundBooking.theme?.images?.[0]"
+              :src="foundBooking.theme.images[0]"
+              alt=""
+              class="h-14 w-14 shrink-0 rounded-xl object-cover"
+            />
+            <div
+              v-else
+              class="flex h-14 w-14 shrink-0 items-center justify-center rounded-xl bg-[#FAF8F4] text-gray-400"
+            >
+              <Calendar class="h-5 w-5" />
+            </div>
+            <div class="min-w-0 flex-1">
+              <p
+                v-if="foundBooking.package_name"
+                class="truncate text-base font-semibold text-neutral-900"
+              >
+                {{ foundBooking.package_name }}
+              </p>
+              <p
+                class="truncate"
+                :class="
+                  foundBooking.package_name
+                    ? 'text-sm text-gray-500'
+                    : 'text-base font-semibold text-neutral-900'
+                "
+              >
+                {{ foundBooking.theme?.name }}
+              </p>
+              <p class="truncate text-sm text-gray-500">
+                {{ studioStore.studio?.name }}
+              </p>
+            </div>
           </div>
 
           <div
-            v-if="
-              foundBooking.deposit_amount &&
-              foundBooking.deposit_amount < foundBooking.total_amount
-            "
-            class="flex justify-between text-sm text-green-700"
+            v-if="foundBooking.package_sessions?.length"
+            class="space-y-2"
           >
-            <span>{{ t("deposit") }} ({{ t("depositPaid") }})</span>
-            <span class="tabular-nums font-medium">{{
-              formatAmount(foundBooking.deposit_amount)
-            }}</span>
+            <p class="text-xs font-medium uppercase tracking-wide text-gray-500">
+              {{ t("packages") }}
+            </p>
+            <div
+              v-for="(session, index) in foundBooking.package_sessions"
+              :key="session.id"
+              class="rounded-xl bg-[#FAF8F4] px-3 py-2.5"
+            >
+              <p class="text-xs text-gray-500">
+                {{
+                  t("packageSetOf")
+                    .replace("{n}", String(session.package_sequence || index + 1))
+                    .replace(
+                      "{m}",
+                      String(foundBooking.package_sessions.length),
+                    )
+                }}
+              </p>
+              <p class="text-sm font-semibold text-neutral-900">
+                {{ session.theme_name }}
+              </p>
+              <p class="text-xs text-gray-500">
+                {{ session.booking_date }} · {{ session.start_time }} -
+                {{ session.end_time }}
+              </p>
+            </div>
+          </div>
+
+          <dl
+            v-else
+            class="grid grid-cols-2 gap-3 rounded-xl bg-[#FAF8F4] p-3"
+          >
+            <div class="flex items-start gap-2.5">
+              <Calendar class="mt-0.5 h-4 w-4 shrink-0 text-gray-400" />
+              <div class="min-w-0">
+                <dt class="text-[11px] text-gray-500">{{ t("date") }}</dt>
+                <dd class="text-sm font-medium text-neutral-900">
+                  {{ formattedDate }}
+                </dd>
+              </div>
+            </div>
+            <div class="flex items-start gap-2.5">
+              <Clock class="mt-0.5 h-4 w-4 shrink-0 text-gray-400" />
+              <div class="min-w-0">
+                <dt class="text-[11px] text-gray-500">{{ t("time") }}</dt>
+                <dd class="text-sm font-medium text-neutral-900">
+                  {{ formattedTime }}
+                </dd>
+              </div>
+            </div>
+            <div
+              v-if="foundBooking.pax_count"
+              class="col-span-2 flex items-start gap-2.5 border-t border-[#E5E0D5]/60 pt-2.5"
+            >
+              <Users class="mt-0.5 h-4 w-4 shrink-0 text-gray-400" />
+              <div class="min-w-0">
+                <dt class="text-[11px] text-gray-500">
+                  {{ t("numberOfGuests") }}
+                </dt>
+                <dd class="text-sm font-medium text-neutral-900">
+                  {{ foundBooking.pax_count }} {{ t("people") }}
+                </dd>
+              </div>
+            </div>
+          </dl>
+        </section>
+
+        <!-- Card 2: Customer Details & Payment Summary -->
+        <section class="space-y-4 rounded-2xl border border-[#E5E0D5] bg-white p-4">
+          <div class="space-y-3">
+            <h3 class="text-sm font-semibold text-neutral-900">
+              {{ t("customerDetails") || "Customer Details" }}
+            </h3>
+            <dl class="space-y-2 text-sm">
+              <div class="flex justify-between gap-3">
+                <dt class="text-gray-500">{{ t("name") || "Name" }}</dt>
+                <dd class="text-right font-medium text-neutral-900">
+                  {{ foundBooking.customer_name }}
+                </dd>
+              </div>
+              <div class="flex justify-between gap-3">
+                <dt class="text-gray-500">{{ t("phone") || "Phone" }}</dt>
+                <dd class="tabular-nums text-right font-medium text-neutral-900">
+                  {{ foundBooking.customer_phone }}
+                </dd>
+              </div>
+              <div
+                v-if="foundBooking.customer_email"
+                class="flex justify-between gap-3"
+              >
+                <dt class="text-gray-500">{{ t("email") || "Email" }}</dt>
+                <dd class="break-all text-right font-medium text-neutral-900">
+                  {{ foundBooking.customer_email }}
+                </dd>
+              </div>
+              <div
+                v-if="formattedCreatedDate"
+                class="flex justify-between gap-3"
+              >
+                <dt class="text-gray-500">{{ t("bookedOn") }}</dt>
+                <dd class="tabular-nums text-right font-medium text-neutral-900">
+                  {{ formattedCreatedDate }}
+                </dd>
+              </div>
+            </dl>
           </div>
 
           <div
-            v-if="
-              foundBooking.balance_amount && foundBooking.balance_amount > 0
-            "
-            class="flex justify-between text-sm text-amber-700"
+            v-if="foundBooking.total_amount !== undefined"
+            class="space-y-3 border-t border-dashed border-[#E5E0D5] pt-4"
           >
-            <span>{{ t("balance") }} ({{ t("remaining") }})</span>
-            <span class="tabular-nums font-medium">{{
-              formatAmount(foundBooking.balance_amount)
-            }}</span>
+            <h3 class="flex items-center gap-2 text-sm font-semibold text-neutral-900">
+              <Receipt class="h-4 w-4 text-gray-400" />
+              {{ t("paymentSummary") }}
+            </h3>
+
+            <dl class="space-y-2 text-sm">
+              <div class="flex justify-between gap-3">
+                <dt class="text-gray-500">
+                  {{ foundBooking.theme?.name }} ({{
+                    foundBooking.theme?.base_pax || 1
+                  }}
+                  {{ t("people") }})
+                </dt>
+                <dd class="tabular-nums font-medium text-neutral-900">
+                  {{ formatAmount(foundBooking.base_price) }}
+                </dd>
+              </div>
+
+              <div
+                v-if="
+                  foundBooking.extra_pax_fee && foundBooking.extra_pax_fee > 0
+                "
+                class="flex justify-between gap-3"
+              >
+                <dt class="text-gray-500">
+                  {{
+                    t("extraPaxCount").replace(
+                      "{n}",
+                      String(
+                        foundBooking.pax_count -
+                          (foundBooking.theme?.base_pax || 1),
+                      ),
+                    )
+                  }}
+                </dt>
+                <dd class="tabular-nums font-medium text-neutral-900">
+                  {{ formatAmount(foundBooking.extra_pax_fee) }}
+                </dd>
+              </div>
+
+              <div
+                v-if="
+                  foundBooking.special_pricing_applied &&
+                  foundBooking.special_pricing_applied !== 0
+                "
+                class="flex justify-between gap-3"
+              >
+                <dt class="text-gray-500">
+                  {{
+                    foundBooking.special_pricing_label || t("specialPrice")
+                  }}
+                </dt>
+                <dd class="tabular-nums font-medium text-neutral-900">
+                  {{ foundBooking.special_pricing_applied > 0 ? "+" : ""
+                  }}{{ formatAmount(foundBooking.special_pricing_applied) }}
+                </dd>
+              </div>
+
+              <div
+                v-for="addon in foundBooking.addons"
+                :key="addon.addon?.name || addon.name"
+                class="flex justify-between gap-3"
+              >
+                <dt class="text-gray-500">
+                  {{ addon.addon?.name || addon.name }} × {{ addon.quantity }}
+                </dt>
+                <dd class="tabular-nums font-medium text-neutral-900">
+                  {{ formatAmount(addon.price_at_booking || addon.price) }}
+                </dd>
+              </div>
+
+              <div
+                v-if="
+                  foundBooking.discount_amount &&
+                  foundBooking.discount_amount > 0
+                "
+                class="flex justify-between gap-3 border-t border-gray-100 pt-2"
+              >
+                <dt class="text-[#15803D]">
+                  {{ t("discount") }}
+                  <span v-if="foundBooking.coupon_code"
+                    >({{ foundBooking.coupon_code }})</span
+                  >
+                </dt>
+                <dd class="tabular-nums font-medium text-[#15803D]">
+                  -{{ formatAmount(foundBooking.discount_amount) }}
+                </dd>
+              </div>
+            </dl>
+
+            <div class="flex items-center justify-between border-t border-gray-100 pt-3">
+              <span class="text-sm text-gray-500">{{ t("status") }}</span>
+              <span
+                :class="[
+                  'inline-flex items-center gap-1.5 rounded-md px-2 py-0.5 text-xs font-medium capitalize',
+                  getPaymentStatusBadge(foundBooking.payment_status).class,
+                ]"
+              >
+                {{ getPaymentStatusBadge(foundBooking.payment_status).text }}
+              </span>
+            </div>
+
+            <div class="flex items-baseline justify-between">
+              <span class="text-base font-medium text-neutral-900">{{
+                t("total")
+              }}</span>
+              <span class="tabular-nums text-lg font-semibold text-neutral-900">{{
+                formatAmount(foundBooking.total_amount)
+              }}</span>
+            </div>
+
+            <div
+              v-if="
+                foundBooking.deposit_amount &&
+                foundBooking.deposit_amount < foundBooking.total_amount
+              "
+              class="flex justify-between text-sm text-[#15803D]"
+            >
+              <span>{{ t("depositPaid") }}</span>
+              <span class="tabular-nums font-medium">{{
+                formatAmount(foundBooking.deposit_amount)
+              }}</span>
+            </div>
+
+            <div
+              v-if="
+                foundBooking.balance_amount && foundBooking.balance_amount > 0
+              "
+              class="flex items-center justify-between gap-3 text-sm"
+            >
+              <span class="flex flex-wrap items-center gap-2 text-gray-600">
+                <span>{{ t("balanceDueAtStudio") }}</span>
+                <span
+                  class="rounded-full bg-amber-50 px-2 py-0.5 text-[10px] font-medium text-amber-800"
+                >
+                  {{ t("payAtStudio") }}
+                </span>
+              </span>
+              <span class="tabular-nums font-semibold text-[#1A1A1A]">{{
+                formatAmount(foundBooking.balance_amount)
+              }}</span>
+            </div>
           </div>
         </section>
 
@@ -763,18 +916,22 @@ const getWhatsAppUrl = computed(() => {
           </p>
         </section>
 
-        <div class="flex flex-col gap-2 pt-2">
+        <div class="flex flex-col gap-2.5 pt-2">
           <a
             v-if="getWhatsAppUrl"
             :href="getWhatsAppUrl"
             target="_blank"
             rel="noopener noreferrer"
-            class="bk-cta-primary"
+            class="flex h-12 w-full items-center justify-center gap-2 rounded-xl bg-neutral-900 px-4 text-sm font-medium text-white transition-colors hover:bg-neutral-800"
           >
             <MessageCircle class="h-4 w-4" />
             {{ t("contactStudio") }}
           </a>
-          <button type="button" class="bk-cta-secondary w-full" @click="reset">
+          <button
+            type="button"
+            class="flex h-12 w-full items-center justify-center gap-2 rounded-xl border border-[#DCD6C8] bg-white px-4 text-sm font-medium text-neutral-900 transition-colors hover:bg-[#FAF8F4]"
+            @click="reset"
+          >
             <RefreshCw class="h-4 w-4" />
             {{ t("checkAnother") }}
           </button>
