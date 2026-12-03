@@ -339,8 +339,9 @@ export const translationsBM: Translations = {
   copyBookingId: "Salin ID",
   bookingIdCopied: "Disalin!",
   sessionsBooked: "sesi ditempah",
-  bookingQrCode: "Kod QR tempahan",
-  bookingQrCodeDesc: "Imbas untuk membuka semula ringkasan tempahan dan bayaran ini.",
+  bookingQrCode: "Kod QR Daftar Masuk",
+  bookingQrCodeDesc:
+    "Simpan kod QR ini dan tunjukkan kepada staf studio semasa anda tiba.",
 
   // Lookup Page
   checkYourBooking: "Semak Tempahan Anda",
@@ -860,8 +861,9 @@ export const translationsEN: Translations = {
   copyBookingId: "Copy ID",
   bookingIdCopied: "Copied!",
   sessionsBooked: "sessions booked",
-  bookingQrCode: "Booking QR code",
-  bookingQrCodeDesc: "Scan to reopen this booking and payment summary.",
+  bookingQrCode: "Check-in QR Code",
+  bookingQrCodeDesc:
+    "Save this QR code and show it to the studio staff when you arrive.",
 
   // Lookup Page
   checkYourBooking: "Check Your Booking",
