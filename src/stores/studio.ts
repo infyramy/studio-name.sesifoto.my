@@ -9,7 +9,7 @@ import type {
   BookingPackage,
 } from "@/types";
 import { api } from "@/services/api";
-import { setTurnstileSiteKey } from "@/lib/turnstile";
+import { preloadTurnstile, setTurnstileSiteKey } from "@/lib/turnstile";
 import { getStudioSlugFromHost } from "@/utils/slug";
 
 const LANGUAGE_SESSION_KEY = "sesifoto_visitor_language";
@@ -81,6 +81,7 @@ export const useStudioStore = defineStore("studio", () => {
       studio.value = studioData;
       websiteSettings.value = settingsData;
       setTurnstileSiteKey(bookingProtection.turnstileSiteKey);
+      preloadTurnstile();
 
       // Language: visitor toggle (session) > LP/website default > studio default
       const sessionLang = readSessionLanguage();

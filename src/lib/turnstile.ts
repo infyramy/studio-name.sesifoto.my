@@ -77,24 +77,11 @@ function settle(token?: string, error?: Error) {
   pendingReject = null;
 }
 
-/**
- * Get a fresh single-use Turnstile token for one protected request.
- */
-export async function getTurnstileToken(): Promise<string | undefined> {
+async function ensureTurnstileWidget(): Promise<TurnstileApi | null> {
   if (!platformSiteKey) {
-    return undefined;
+    return null;
   }
-  if (pending) {
-    return pending;
-  }
-
   const turnstile = await loadTurnstile();
-
-  pending = new Promise<string>((resolve, reject) => {
-    pendingResolve = resolve;
-    pendingReject = reject;
-  });
-
   if (widgetId === null) {
     const container = document.createElement("div");
     container.style.display = "none";
@@ -109,10 +96,62 @@ export async function getTurnstileToken(): Promise<string | undefined> {
       "timeout-callback": () =>
         settle(undefined, new Error("Turnstile timed out")),
     });
-  } else {
-    turnstile.reset(widgetId);
+  }
+  return turnstile;
+}
+
+/** Load Cloudflare script and render widget before the customer confirms a hold. */
+export function preloadTurnstile(): void {
+  if (!platformSiteKey) {
+    return;
+  }
+  void ensureTurnstileWidget().catch(() => {
+    // Hold flow will try again when reserving a slot.
+  });
+}
+
+const CLIENT_TURNSTILE_TIMEOUT_MS = 20_000;
+
+/**
+ * Get a fresh single-use Turnstile token for one protected request.
+ */
+export async function getTurnstileToken(): Promise<string | undefined> {
+  if (!platformSiteKey) {
+    return undefined;
+  }
+  if (pending) {
+    return pending;
   }
 
+  const turnstile = await ensureTurnstileWidget();
+  if (!turnstile || widgetId === null) {
+    return undefined;
+  }
+
+  pending = new Promise<string>((resolve, reject) => {
+    pendingResolve = resolve;
+    pendingReject = reject;
+  });
+
+  turnstile.reset(widgetId);
   turnstile.execute(widgetId);
-  return pending;
+
+  let timeoutId: ReturnType<typeof setTimeout> | undefined;
+  const timeout = new Promise<string>((_, reject) => {
+    timeoutId = setTimeout(
+      () => reject(new Error("Turnstile timed out")),
+      CLIENT_TURNSTILE_TIMEOUT_MS,
+    );
+  });
+
+  try {
+    return await Promise.race([pending, timeout]);
+  } catch {
+    settle(undefined, new Error("Turnstile timed out"));
+    return undefined;
+  } finally {
+    if (timeoutId) {
+      clearTimeout(timeoutId);
+    }
+  }
 }
