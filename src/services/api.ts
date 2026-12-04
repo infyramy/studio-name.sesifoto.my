@@ -1040,7 +1040,7 @@ export const api = {
         startTime,
         endTime,
         sessionId,
-        turnstileToken,
+        ...(turnstileToken ? { turnstileToken } : {}),
       },
     });
   },
@@ -1084,7 +1084,7 @@ export const api = {
       body: {
         sessionId,
         slots,
-        turnstileToken,
+        ...(turnstileToken ? { turnstileToken } : {}),
       },
     });
   },

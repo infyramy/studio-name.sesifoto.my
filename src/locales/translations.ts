@@ -482,6 +482,9 @@ export const translationsBM: Translations = {
   slotUnavailableHint: "Tidak tersedia (telah ditempah atau sedang ditahan)",
   slotNoLongerAvailableMessage:
     "Slot ini telah ditempah atau sedang ditahan. Sila pilih masa lain, atau tunggu beberapa minit jika anda baru mengalami ralat bayaran.",
+  slotTimeHasPassed: "Masa slot telah berlalu",
+  slotTimeHasPassedMessage:
+    "Masa ini sudah berlalu. Sila pilih slot masa yang lain.",
   slotBeingBooked: "Slot Sedang Ditempah",
   slotBeingBookedMessage:
     "Slot ini sedang ditempah oleh pelanggan lain. Sila cuba lagi dalam beberapa minit.",
@@ -505,6 +508,12 @@ export const translationsBM: Translations = {
     "Slot masa telah tamat tempoh dan telah dikeluarkan dari troli.",
   failedToAddToCart:
     "Gagal menambah ke troli. Slot mungkin sudah tidak tersedia.",
+  holdVerificationFailedTitle: "Pengesahan gagal",
+  holdVerificationFailedMessage:
+    "Kami tidak dapat mengesahkan sesi ini. Sila cuba semula, atau gunakan pelayar lain jika masalah berterusan.",
+  holdServiceUnavailableTitle: "Tidak dapat menempah slot",
+  holdServiceUnavailableMessage:
+    "Perkhidmatan tempahan sedang mengalami gangguan teknikal. Sila cuba lagi sebentar lagi. Jika masalah berterusan, hubungi studio.",
   restoredItems: "item dipulihkan",
   itemsExpired: "item tamat tempoh",
   allItemsExpired: "Semua item dalam troli telah tamat tempoh.",
@@ -1004,6 +1013,9 @@ export const translationsEN: Translations = {
   slotUnavailableHint: "Unavailable (booked or temporarily held)",
   slotNoLongerAvailableMessage:
     "This slot is booked or temporarily held. Pick another time, or wait a few minutes if you just had a payment error.",
+  slotTimeHasPassed: "This time has passed",
+  slotTimeHasPassedMessage:
+    "This time slot is already in the past. Please choose another time.",
   slotBeingBooked: "Slot Being Booked",
   slotBeingBookedMessage:
     "This slot is currently being booked by another customer. Try again in a few minutes.",
@@ -1025,6 +1037,12 @@ export const translationsEN: Translations = {
   minutesRemaining: "minutes remaining",
   itemExpiredRemoved: "Time slot expired and was removed from cart.",
   failedToAddToCart: "Failed to add to cart. Slot may no longer be available.",
+  holdVerificationFailedTitle: "Verification failed",
+  holdVerificationFailedMessage:
+    "We could not verify this session. Please try again, or use another browser if it keeps failing.",
+  holdServiceUnavailableTitle: "Could not reserve this slot",
+  holdServiceUnavailableMessage:
+    "Booking is temporarily unavailable on our side. Please try again in a moment. If this continues, contact the studio.",
   restoredItems: "item(s) restored",
   itemsExpired: "item(s) expired",
   allItemsExpired: "All cart items have expired.",

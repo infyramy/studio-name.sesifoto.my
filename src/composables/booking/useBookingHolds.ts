@@ -1,5 +1,6 @@
 import { ref } from "vue";
 import { api } from "@/services/api";
+import { rethrowHoldApiError } from "@/lib/hold-api-error";
 import { getTurnstileToken } from "@/lib/turnstile";
 import type { CartHold } from "./types";
 
@@ -44,21 +45,8 @@ export function useBookingHolds(options: {
         expiresAt: response.expiresAt,
         createdAt: response.createdAt,
       };
-    } catch (error: any) {
-      if (
-        error?.data?.message === "SLOT_NO_LONGER_AVAILABLE" ||
-        error?.message === "SLOT_NO_LONGER_AVAILABLE" ||
-        error?.statusCode === 400
-      ) {
-        throw new Error("SLOT_NO_LONGER_AVAILABLE");
-      }
-      if (
-        error?.data?.message === "SLOT_TIME_HAS_PASSED" ||
-        error?.message === "SLOT_TIME_HAS_PASSED"
-      ) {
-        throw new Error("SLOT_TIME_HAS_PASSED");
-      }
-      throw error;
+    } catch (error: unknown) {
+      rethrowHoldApiError(error);
     }
   }
 
@@ -93,21 +81,8 @@ export function useBookingHolds(options: {
         expiresAt: response.expiresAt,
         createdAt: response.createdAt,
       }));
-    } catch (error: any) {
-      if (
-        error?.data?.message === "SLOT_NO_LONGER_AVAILABLE" ||
-        error?.message === "SLOT_NO_LONGER_AVAILABLE" ||
-        error?.statusCode === 400
-      ) {
-        throw new Error("SLOT_NO_LONGER_AVAILABLE");
-      }
-      if (
-        error?.data?.message === "SLOT_TIME_HAS_PASSED" ||
-        error?.message === "SLOT_TIME_HAS_PASSED"
-      ) {
-        throw new Error("SLOT_TIME_HAS_PASSED");
-      }
-      throw error;
+    } catch (error: unknown) {
+      rethrowHoldApiError(error);
     }
   }
 

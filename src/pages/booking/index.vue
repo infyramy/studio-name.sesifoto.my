@@ -60,6 +60,7 @@ import {
   deriveAccessiblePortalAccent,
   readablePortalAccentText,
 } from "@/utils/portal-color";
+import { showHoldCreationError } from "@/lib/hold-api-error";
 
 const { sanitize } = useSanitize();
 
@@ -2171,6 +2172,39 @@ const processTimeSlots = (slots: any[], dateStr: string) => {
   });
 };
 
+async function refreshTimeSlotsForSelectedDate() {
+  if (!selectedTheme.value || !studioStore.studio || !selectedDate.value) {
+    return;
+  }
+  loadingSlots.value = true;
+  try {
+    const slots = await loadTimeSlotsForDate(selectedDate.value);
+    timeSlots.value = processTimeSlots(slots, selectedDate.value);
+  } catch (err) {
+    console.error("Failed to load time slots:", err);
+  } finally {
+    loadingSlots.value = false;
+  }
+}
+
+async function handleHoldCreationFailure(error: unknown) {
+  const handled = await showHoldCreationError(error, {
+    showModal: async (config) => {
+      await showModal(config);
+    },
+    t,
+    onRefreshSlots: refreshTimeSlotsForSelectedDate,
+  });
+  if (!handled) {
+    await showModal({
+      title: t("error"),
+      message: t("failedToAddToCart"),
+      type: "error",
+      confirmText: t("ok"),
+    });
+  }
+}
+
 const selectDate = async (dateStr: string) => {
   selectedDate.value = dateStr;
   selectedSlot.value = null; // Reset slot
@@ -2964,34 +2998,10 @@ const addToCart = async () => {
     paxCount.value = 1;
     selectedAddons.value = {};
     timeSlots.value = [];
-  } catch (error: any) {
-    if (error.message === "SLOT_NO_LONGER_AVAILABLE") {
-      await showModal({
-        title: t("slotNoLongerAvailable"),
-        message: t("failedToAddToCart"),
-        type: "error",
-        confirmText: t("ok"),
-      });
-    } else if (error.message === "SLOT_TIME_HAS_PASSED") {
-      await showModal({
-        title: t("slotTimeHasPassed") || "Slot Time Has Passed",
-        message:
-          t("slotTimeHasPassedMessage") ||
-          "This time slot has already passed. Please select a different time.",
-        type: "error",
-        confirmText: t("ok"),
-      });
-      // Refresh time slots to show updated availability
-      if (selectedDate.value) {
-        await selectDate(selectedDate.value);
-      }
-    } else {
-      await showModal({
-        title: t("error"),
-        message: t("failedToAddToCart"),
-        type: "error",
-        confirmText: t("ok"),
-      });
+  } catch (error: unknown) {
+    await handleHoldCreationFailure(error);
+    if (selectedDate.value) {
+      await selectDate(selectedDate.value);
     }
   } finally {
     isCreatingHold.value = false;
@@ -3304,17 +3314,7 @@ const nextStep = async () => {
       holdExpiresAt.value = null;
       stopHoldCountdown();
 
-      if (
-        error.message === "SLOT_NO_LONGER_AVAILABLE" ||
-        error.message === "SLOT_TIME_HAS_PASSED"
-      ) {
-        await showModal({
-          title: t("slotNoLongerAvailable"),
-          message: t("slotNoLongerAvailableMessage"),
-          type: "error",
-          confirmText: t("ok"),
-        });
-      }
+      await handleHoldCreationFailure(error);
       if (selectedDate.value) {
         await selectDate(selectedDate.value);
       }
@@ -3362,57 +3362,8 @@ const nextStep = async () => {
 
           startHoldCountdown();
           currentStep.value++;
-        } catch (error: any) {
-          if (error.message === "SLOT_NO_LONGER_AVAILABLE") {
-            await showModal({
-              title: t("slotNoLongerAvailable"),
-              message: t("slotNoLongerAvailableMessage"),
-              type: "error",
-              confirmText: t("ok"),
-            });
-            // Release any holds that were already created
-            // (confirmedSlots may have partial holds)
-            // Refresh time slots
-            if (
-              selectedTheme.value &&
-              studioStore.studio &&
-              selectedDate.value
-            ) {
-              loadingSlots.value = true;
-              try {
-                const slots = await loadTimeSlotsForDate(selectedDate.value);
-                timeSlots.value = processTimeSlots(slots, selectedDate.value);
-              } catch (err) {
-                console.error("Failed to load time slots:", err);
-              } finally {
-                loadingSlots.value = false;
-              }
-            }
-          } else if (error.message === "SLOT_TIME_HAS_PASSED") {
-            await showModal({
-              title: t("slotTimeHasPassed") || "Slot Time Has Passed",
-              message:
-                t("slotTimeHasPassedMessage") ||
-                "This time slot has already passed. Please select a different time.",
-              type: "error",
-              confirmText: t("ok"),
-            });
-            if (
-              selectedTheme.value &&
-              studioStore.studio &&
-              selectedDate.value
-            ) {
-              loadingSlots.value = true;
-              try {
-                const slots = await loadTimeSlotsForDate(selectedDate.value);
-                timeSlots.value = processTimeSlots(slots, selectedDate.value);
-              } catch (err) {
-                console.error("Failed to load time slots:", err);
-              } finally {
-                loadingSlots.value = false;
-              }
-            }
-          }
+        } catch (error: unknown) {
+          await handleHoldCreationFailure(error);
         } finally {
           isCreatingHold.value = false;
         }
@@ -3458,48 +3409,8 @@ const nextStep = async () => {
         }
 
         currentStep.value++;
-      } catch (error: any) {
-        if (error.message === "SLOT_NO_LONGER_AVAILABLE") {
-          await showModal({
-            title: t("slotNoLongerAvailable"),
-            message: t("slotNoLongerAvailableMessage"),
-            type: "error",
-            confirmText: t("ok"),
-          });
-          // Refresh time slots
-          if (selectedTheme.value && studioStore.studio && selectedDate.value) {
-            loadingSlots.value = true;
-            try {
-              const slots = await loadTimeSlotsForDate(selectedDate.value);
-              timeSlots.value = processTimeSlots(slots, selectedDate.value);
-            } catch (err) {
-              console.error("Failed to load time slots:", err);
-            } finally {
-              loadingSlots.value = false;
-            }
-          }
-        } else if (error.message === "SLOT_TIME_HAS_PASSED") {
-          await showModal({
-            title: t("slotTimeHasPassed") || "Slot Time Has Passed",
-            message:
-              t("slotTimeHasPassedMessage") ||
-              "This time slot has already passed. Please select a different time.",
-            type: "error",
-            confirmText: t("ok"),
-          });
-          // Refresh time slots
-          if (selectedTheme.value && studioStore.studio && selectedDate.value) {
-            loadingSlots.value = true;
-            try {
-              const slots = await loadTimeSlotsForDate(selectedDate.value);
-              timeSlots.value = processTimeSlots(slots, selectedDate.value);
-            } catch (err) {
-              console.error("Failed to load time slots:", err);
-            } finally {
-              loadingSlots.value = false;
-            }
-          }
-        }
+      } catch (error: unknown) {
+        await handleHoldCreationFailure(error);
       } finally {
         isCreatingHold.value = false;
       }
