@@ -1,5 +1,6 @@
 import { ref } from "vue";
 import { api } from "@/services/api";
+import { getTurnstileToken } from "@/lib/turnstile";
 import type { CartHold } from "./types";
 
 export function useBookingHolds(options: {
@@ -29,6 +30,7 @@ export function useBookingHolds(options: {
         slotData.startTime,
         slotData.endTime,
         getSessionId(),
+        await getTurnstileToken(),
       );
 
       return {
@@ -77,6 +79,7 @@ export function useBookingHolds(options: {
           endTime: s.endTime,
         })),
         getSessionId(),
+        await getTurnstileToken(),
       );
 
       return responses.map((response) => ({

@@ -225,6 +225,10 @@ export const api = {
     return true;
   },
 
+  async getBookingProtection(): Promise<{ turnstileSiteKey: string | null }> {
+    return apiFetch("/public/booking-protection");
+  },
+
   // Get website settings
   async getWebsiteSettings(slug: string): Promise<WebsiteSettings> {
     const data = await apiFetch(`/public/studio/${slug}/website-settings`);
@@ -1016,6 +1020,7 @@ export const api = {
     startTime: string,
     endTime: string,
     sessionId: string,
+    turnstileToken?: string,
   ): Promise<{
     holdId: string;
     themeId: string;
@@ -1035,6 +1040,7 @@ export const api = {
         startTime,
         endTime,
         sessionId,
+        turnstileToken,
       },
     });
   },
@@ -1059,6 +1065,7 @@ export const api = {
       endTime: string;
     }[],
     sessionId: string,
+    turnstileToken?: string,
   ): Promise<
     Array<{
       holdId: string;
@@ -1077,6 +1084,7 @@ export const api = {
       body: {
         sessionId,
         slots,
+        turnstileToken,
       },
     });
   },

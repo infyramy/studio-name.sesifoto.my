@@ -9,6 +9,7 @@ import type {
   BookingPackage,
 } from "@/types";
 import { api } from "@/services/api";
+import { setTurnstileSiteKey } from "@/lib/turnstile";
 import { getStudioSlugFromHost } from "@/utils/slug";
 
 const LANGUAGE_SESSION_KEY = "sesifoto_visitor_language";
@@ -71,13 +72,15 @@ export const useStudioStore = defineStore("studio", () => {
       }
 
       // Fetch studio data and website settings in parallel
-      const [studioData, settingsData] = await Promise.all([
+      const [studioData, settingsData, bookingProtection] = await Promise.all([
         api.getStudioBySlug(studioSlug),
         api.getWebsiteSettings(studioSlug),
+        api.getBookingProtection(),
       ]);
 
       studio.value = studioData;
       websiteSettings.value = settingsData;
+      setTurnstileSiteKey(bookingProtection.turnstileSiteKey);
 
       // Language: visitor toggle (session) > LP/website default > studio default
       const sessionLang = readSessionLanguage();

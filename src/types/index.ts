@@ -51,6 +51,7 @@ export interface WebsiteSettings {
   bookingWindowStart?: string;
   bookingWindowEnd?: string;
   chipFeeMode?: "on_top" | "absorbed";
+  metaPixelId?: string;
 }
 
 // Booking Package Types

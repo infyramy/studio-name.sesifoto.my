@@ -1,5 +1,6 @@
 import type { Router } from "vue-router";
 import { api } from "@/services/api";
+import { trackMeta } from "@/lib/meta-pixel";
 import type { BatchBookingRequest, Booking } from "@/types";
 
 export type CheckoutPaymentType = "full" | "deposit";
@@ -74,6 +75,9 @@ export function applyCheckoutResult(
   router: Router,
   result: CheckoutResult,
 ): void {
+  if (result.status === "chip" || result.status === "skipped") {
+    trackMeta("InitiateCheckout");
+  }
   if (result.status === "skipped") {
     router.push(`/success/${result.bookingNumbers}`);
     return;

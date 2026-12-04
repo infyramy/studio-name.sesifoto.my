@@ -9,6 +9,7 @@ import { format } from "date-fns";
 import QRCode from "qrcode";
 import type { Booking } from "@/types";
 import confetti from "canvas-confetti";
+import { metaPurchaseEventId, trackMeta } from "@/lib/meta-pixel";
 import {
   CheckCircle2,
   Loader2,
@@ -315,6 +316,26 @@ watch(
     if (!isCelebratoryPayment(booking.value)) return;
     await nextTick();
     fireConfetti();
+    const eventId = metaPurchaseEventId(bookingIds);
+    const seenKey = `meta_purchase_${eventId}`;
+    try {
+      if (sessionStorage.getItem(seenKey)) return;
+      sessionStorage.setItem(seenKey, "1");
+    } catch {
+      // Still send once for this page load if storage is blocked.
+    }
+    const valueSen = bookings.value.reduce((sum, item) => {
+      const base =
+        item.payment_status === "partially_paid"
+          ? item.deposit_amount
+          : item.total_amount;
+      return sum + (base || 0) + (item.chip_fee_paid || 0);
+    }, 0);
+    trackMeta(
+      "Purchase",
+      { currency: "MYR", value: valueSen / 100 },
+      eventId,
+    );
   },
 );
 
