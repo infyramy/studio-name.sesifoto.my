@@ -61,6 +61,10 @@ import {
   readablePortalAccentText,
 } from "@/utils/portal-color";
 import { showHoldCreationError } from "@/lib/hold-api-error";
+import {
+  discardCachedTurnstileToken,
+  prefetchTurnstileToken,
+} from "@/lib/turnstile";
 
 const { sanitize } = useSanitize();
 
@@ -2726,6 +2730,7 @@ function stopUnifiedCartHoldTimer() {
 }
 
 function showHoldConfirmationDialog(): Promise<boolean> {
+  prefetchTurnstileToken();
   const duration = studioStore.studio?.settings?.cart_hold_duration || 10;
   return showModal({
     title: t("reserveThisSlot"),
@@ -2743,6 +2748,7 @@ function showHoldConfirmationDialog(): Promise<boolean> {
 }
 
 function showMultiSlotHoldConfirmationDialog(): Promise<boolean> {
+  prefetchTurnstileToken();
   const duration = studioStore.studio?.settings?.cart_hold_duration || 10;
   const slotsList = selectedSlots.value
     .map((s) => `<b>${s.start} - ${s.end}</b>`)
@@ -3240,7 +3246,10 @@ const nextStep = async () => {
 
     if (!isCartModeEnabled.value) {
       const confirmed = await showHoldConfirmationDialog();
-      if (!confirmed) return;
+      if (!confirmed) {
+        discardCachedTurnstileToken();
+        return;
+      }
     }
 
     try {
@@ -3333,6 +3342,9 @@ const nextStep = async () => {
       if (selectedSlots.value.length === 0) return;
 
       const confirmed = await showMultiSlotHoldConfirmationDialog();
+      if (!confirmed) {
+        discardCachedTurnstileToken();
+      }
       if (confirmed) {
         try {
           isCreatingHold.value = true;
@@ -3375,6 +3387,10 @@ const nextStep = async () => {
     if (!selectedSlot.value) return;
 
     const confirmed = await showHoldConfirmationDialog();
+
+    if (!confirmed) {
+      discardCachedTurnstileToken();
+    }
 
     if (confirmed) {
       try {

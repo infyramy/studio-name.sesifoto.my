@@ -36,6 +36,8 @@ declare global {
 let scriptPromise: Promise<TurnstileApi> | null = null;
 let widgetId: string | null = null;
 let pending: Promise<string> | null = null;
+/** In-flight token while the hold confirmation modal is open. */
+let prefetchPromise: Promise<string | undefined> | null = null;
 let pendingResolve: ((token: string) => void) | null = null;
 let pendingReject: ((error: Error) => void) | null = null;
 
@@ -112,10 +114,7 @@ export function preloadTurnstile(): void {
 
 const CLIENT_TURNSTILE_TIMEOUT_MS = 20_000;
 
-/**
- * Get a fresh single-use Turnstile token for one protected request.
- */
-export async function getTurnstileToken(): Promise<string | undefined> {
+async function acquireTurnstileToken(): Promise<string | undefined> {
   if (!platformSiteKey) {
     return undefined;
   }
@@ -154,4 +153,31 @@ export async function getTurnstileToken(): Promise<string | undefined> {
       clearTimeout(timeoutId);
     }
   }
+}
+
+/** Start Turnstile while the hold confirmation modal is open. */
+export function prefetchTurnstileToken(): void {
+  if (!platformSiteKey || prefetchPromise || pending) {
+    return;
+  }
+  prefetchPromise = acquireTurnstileToken().finally(() => {
+    prefetchPromise = null;
+  });
+}
+
+export function discardCachedTurnstileToken(): void {
+  prefetchPromise = null;
+}
+
+/** Use a prefetched token when possible, otherwise request one now. */
+export async function getTurnstileTokenForHold(): Promise<string | undefined> {
+  if (prefetchPromise) {
+    return prefetchPromise;
+  }
+  return acquireTurnstileToken();
+}
+
+/** @deprecated Use getTurnstileTokenForHold at hold time. */
+export async function getTurnstileToken(): Promise<string | undefined> {
+  return acquireTurnstileToken();
 }
