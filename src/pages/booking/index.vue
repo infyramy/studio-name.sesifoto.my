@@ -3638,16 +3638,12 @@ const nextStep = async () => {
         };
 
 
-        const paymentType =
-          studioStore.websiteSettings?.paymentType || "deposit";
-
-        // Same source as summary / pay button (includes package deposit rules)
         const totalPaymentAmount =
           paymentAmount.value <= 0 ? 0 : paymentAmount.value;
 
         const { result } = await submitPublicBookingCheckout({
           batchRequest,
-          paymentType,
+          paymentType: effectivePaymentType.value,
           amount: totalPaymentAmount,
           clearBookingState,
         });
@@ -3770,17 +3766,11 @@ const nextStep = async () => {
             }),
           };
 
-          const paymentType =
-            (studioStore.websiteSettings?.paymentType as
-              | "full"
-              | "deposit") || "full";
-
-          // Must match server initiatePayment (deposit vs full), not always grand total
           const amountToSend =
             paymentAmount.value <= 0 ? 0 : paymentAmount.value;
           const { result } = await submitPublicBookingCheckout({
             batchRequest,
-            paymentType,
+            paymentType: effectivePaymentType.value,
             amount: amountToSend,
             clearBookingState: clearPersistedBookingState,
           });
@@ -3906,14 +3896,12 @@ const nextStep = async () => {
         };
 
 
-        const paymentType =
-          studioStore.websiteSettings?.paymentType || "deposit";
         const amountToSend =
           paymentAmount.value <= 0 ? 0 : paymentAmount.value;
 
         const { result } = await submitPublicBookingCheckout({
           batchRequest,
-          paymentType,
+          paymentType: effectivePaymentType.value,
           amount: amountToSend,
           clearBookingState,
         });
@@ -4438,8 +4426,50 @@ onUnmounted(() => {
   if (dockPulseTimer) clearTimeout(dockPulseTimer);
 });
 
-const paymentType = computed(() => {
-  return studioStore.studio?.settings.payment_type || "deposit";
+const SCARCITY_SLOT_THRESHOLD = 5;
+
+const studioPaymentMode = computed((): "full" | "deposit" | "both" => {
+  const fromWebsite = studioStore.websiteSettings?.paymentType;
+  const fromStudio = studioStore.studio?.settings.payment_type;
+  const mode = (fromWebsite || fromStudio || "deposit") as string;
+  if (mode === "full" || mode === "deposit" || mode === "both") return mode;
+  return "deposit";
+});
+
+const customerPaymentChoice = ref<"full" | "deposit">("deposit");
+
+const allowsCustomerPaymentChoice = computed(
+  () => studioPaymentMode.value === "both",
+);
+
+const effectivePaymentType = computed((): "full" | "deposit" => {
+  if (studioPaymentMode.value === "both") {
+    return customerPaymentChoice.value;
+  }
+  return studioPaymentMode.value === "deposit" ? "deposit" : "full";
+});
+
+function scarcityCountLabel(count: number | undefined) {
+  if (count == null || count <= 0 || count > SCARCITY_SLOT_THRESHOLD) {
+    return null;
+  }
+  return t("slotsLeftOnDay", { count });
+}
+
+const selectedDateScarcityLabel = computed(() =>
+  scarcityCountLabel(selectedDateInfo.value?.slotsAvailable),
+);
+
+const availableTimeSlotsOnSelectedDay = computed(() => {
+  const slots = isContinuousPackage.value
+    ? continuousTimingOptions.value
+    : timeSlots.value;
+  return slots.filter((slot) => slot.available !== false).length;
+});
+
+const selectedDayTimeScarcityLabel = computed(() => {
+  if (!selectedDate.value) return null;
+  return scarcityCountLabel(availableTimeSlotsOnSelectedDay.value);
 });
 
 const depositPercentage = computed(() => {
@@ -4707,7 +4737,7 @@ const effectiveDepositAmount = computed(() => {
 });
 
 const paymentAmount = computed(() => {
-  if (paymentType.value === "full") {
+  if (effectivePaymentType.value === "full") {
     // For full payment, amount to pay is always the discounted grand total.
     // Do not use deposit/balance split (theme deposit_amount is only for deposit mode).
     return grandTotal.value;
@@ -4721,7 +4751,7 @@ const chipFeeToAdd = computed(() => {
   const mode = studioStore.websiteSettings?.chipFeeMode;
   if (mode == null || String(mode).toLowerCase() !== "on_top") return 0;
   const amount =
-    paymentType.value === "deposit"
+    effectivePaymentType.value === "deposit"
       ? effectiveDepositAmount.value
       : effectiveDepositAmount.value + effectiveBalance.value;
   return amount > 0 ? 100 : 0;
@@ -5773,9 +5803,29 @@ watch(
                       class="bk-date-dot"
                       aria-hidden="true"
                     />
+                    <span
+                      v-if="scarcityCountLabel(d.slotsAvailable)"
+                      class="mt-0.5 text-[9px] font-medium leading-tight text-amber-700"
+                      :class="
+                        selectedDate === d.date ? 'text-amber-100' : ''
+                      "
+                    >
+                      {{ scarcityCountLabel(d.slotsAvailable) }}
+                    </span>
                   </button>
                 </div>
               </div>
+
+              <p
+                v-if="selectedDateScarcityLabel && !isBlackoutDateSelected"
+                class="text-xs font-medium text-amber-800"
+              >
+                {{
+                  t("slotsLeftThisDay", {
+                    count: selectedDateInfo?.slotsAvailable ?? 0,
+                  })
+                }}
+              </p>
 
               <!-- Blackout Date Info -->
               <div
@@ -5847,6 +5897,16 @@ watch(
                   class="text-xs leading-relaxed text-neutral-500"
                 >
                   {{ t("packageContinuousTimingHint") }}
+                </p>
+                <p
+                  v-if="selectedDayTimeScarcityLabel"
+                  class="text-xs font-medium text-amber-800"
+                >
+                  {{
+                    t("slotsLeftThisDay", {
+                      count: availableTimeSlotsOnSelectedDay,
+                    })
+                  }}
                 </p>
               </div>
 
@@ -7480,6 +7540,64 @@ watch(
               </div>
             </div>
 
+            <div
+              v-if="allowsCustomerPaymentChoice"
+              class="space-y-2 rounded-xl border border-neutral-200 bg-white p-3"
+            >
+              <div class="space-y-0.5">
+                <p class="text-sm font-medium text-neutral-900">
+                  {{ t("choosePaymentType") }}
+                </p>
+                <p class="text-xs text-neutral-500">
+                  {{ t("choosePaymentTypeDescription") }}
+                </p>
+              </div>
+              <div class="grid gap-2 sm:grid-cols-2">
+                <button
+                  type="button"
+                  class="rounded-xl border px-3 py-2.5 text-left text-sm transition-colors"
+                  :class="
+                    customerPaymentChoice === 'deposit'
+                      ? 'border-[var(--bk-accent)] bg-[var(--bk-accent)]/5'
+                      : 'border-neutral-200 hover:border-neutral-300'
+                  "
+                  @click="customerPaymentChoice = 'deposit'"
+                >
+                  <span class="font-medium text-neutral-900">{{
+                    t("payDeposit")
+                  }}</span>
+                  <span class="mt-0.5 block text-xs text-neutral-500">
+                    {{
+                      t("payDepositNowAmount", {
+                        amount: formatPriceWhole(effectiveDepositAmount),
+                      })
+                    }}
+                  </span>
+                </button>
+                <button
+                  type="button"
+                  class="rounded-xl border px-3 py-2.5 text-left text-sm transition-colors"
+                  :class="
+                    customerPaymentChoice === 'full'
+                      ? 'border-[var(--bk-accent)] bg-[var(--bk-accent)]/5'
+                      : 'border-neutral-200 hover:border-neutral-300'
+                  "
+                  @click="customerPaymentChoice = 'full'"
+                >
+                  <span class="font-medium text-neutral-900">{{
+                    t("payFullPayment")
+                  }}</span>
+                  <span class="mt-0.5 block text-xs text-neutral-500">
+                    {{
+                      t("payFullNowAmount", {
+                        amount: formatPriceWhole(grandTotal),
+                      })
+                    }}
+                  </span>
+                </button>
+              </div>
+            </div>
+
             <!-- Amount Summary -->
             <div class="bk-summary-amount">
               <div class="bk-summary-amount-body">
@@ -7542,7 +7660,7 @@ watch(
                   >
                 </div>
 
-                <template v-if="paymentType === 'deposit'">
+                <template v-if="effectivePaymentType === 'deposit'">
                   <div
                     v-if="cartDepositPerItem.length > 0"
                     class="space-y-1.5 rounded-xl bg-neutral-50 px-3 py-3"
@@ -7650,7 +7768,7 @@ watch(
                 </div>
                 <p class="mt-1 text-xs leading-relaxed text-neutral-500">
                   {{
-                    paymentType === "deposit"
+                    effectivePaymentType === "deposit"
                       ? t("amountToPayExplanation")
                       : t("fullPaymentExplanation")
                   }}
@@ -8040,6 +8158,64 @@ watch(
               </div>
             </div>
 
+            <div
+              v-if="allowsCustomerPaymentChoice"
+              class="space-y-2 rounded-xl border border-neutral-200 bg-white p-3"
+            >
+              <div class="space-y-0.5">
+                <p class="text-sm font-medium text-neutral-900">
+                  {{ t("choosePaymentType") }}
+                </p>
+                <p class="text-xs text-neutral-500">
+                  {{ t("choosePaymentTypeDescription") }}
+                </p>
+              </div>
+              <div class="grid gap-2 sm:grid-cols-2">
+                <button
+                  type="button"
+                  class="rounded-xl border px-3 py-2.5 text-left text-sm transition-colors"
+                  :class="
+                    customerPaymentChoice === 'deposit'
+                      ? 'border-[var(--bk-accent)] bg-[var(--bk-accent)]/5'
+                      : 'border-neutral-200 hover:border-neutral-300'
+                  "
+                  @click="customerPaymentChoice = 'deposit'"
+                >
+                  <span class="font-medium text-neutral-900">{{
+                    t("payDeposit")
+                  }}</span>
+                  <span class="mt-0.5 block text-xs text-neutral-500">
+                    {{
+                      t("payDepositNowAmount", {
+                        amount: formatPriceWhole(effectiveDepositAmount),
+                      })
+                    }}
+                  </span>
+                </button>
+                <button
+                  type="button"
+                  class="rounded-xl border px-3 py-2.5 text-left text-sm transition-colors"
+                  :class="
+                    customerPaymentChoice === 'full'
+                      ? 'border-[var(--bk-accent)] bg-[var(--bk-accent)]/5'
+                      : 'border-neutral-200 hover:border-neutral-300'
+                  "
+                  @click="customerPaymentChoice = 'full'"
+                >
+                  <span class="font-medium text-neutral-900">{{
+                    t("payFullPayment")
+                  }}</span>
+                  <span class="mt-0.5 block text-xs text-neutral-500">
+                    {{
+                      t("payFullNowAmount", {
+                        amount: formatPriceWhole(grandTotal),
+                      })
+                    }}
+                  </span>
+                </button>
+              </div>
+            </div>
+
             <!-- Amount Summary -->
             <div class="bk-summary-amount">
               <div class="bk-summary-amount-body">
@@ -8219,7 +8395,7 @@ watch(
                   >
                 </div>
 
-                <template v-if="paymentType === 'deposit'">
+                <template v-if="effectivePaymentType === 'deposit'">
                   <div
                     v-if="singleModeDepositPerSlot.length > 1"
                     class="space-y-1.5 rounded-xl bg-neutral-50 px-3 py-3"
@@ -8336,7 +8512,7 @@ watch(
                 </div>
                 <p class="mt-1 text-xs leading-relaxed text-neutral-500">
                   {{
-                    paymentType === "deposit"
+                    effectivePaymentType === "deposit"
                       ? t("amountToPayExplanation")
                       : t("fullPaymentExplanation")
                   }}
