@@ -1711,7 +1711,7 @@ const selectPackage = (pkg: BookingPackage) => {
   if (!theme) return;
 
   selectedTheme.value = theme;
-  paxCount.value = theme.base_pax;
+  paxCount.value = pkg.basePax || theme.base_pax || 1;
   selectedDate.value = null;
   selectedSlot.value = null;
   selectedSlots.value = [];
@@ -1731,7 +1731,7 @@ function syncPackageThemeFromOrder() {
   const theme = resolveTheme(studioStore.themes, meta.themeId);
   if (!theme) return;
   selectedTheme.value = theme;
-  paxCount.value = theme.base_pax;
+  paxCount.value = activePackage.value?.basePax || theme.base_pax || 1;
 }
 
 function onMovePackageTheme(index: number, delta: number) {
@@ -1889,15 +1889,18 @@ function stashPackageScheduleDraft() {
   if (!slot) return null;
   const sequence =
     currentPackageTheme.value?.sequence ?? currentSequenceIndex.value + 1;
+  const existing = completedSessions.value.find(
+    (s) => s.sequence === sequence,
+  );
   const draft: PackageSessionDraft = {
     theme: selectedTheme.value,
     sequence,
     date: selectedDate.value,
     slot,
-    pax: selectedTheme.value.base_pax || 1,
-    addons: {},
+    pax: existing?.pax ?? packageBasePax(),
+    addons: existing?.addons ? { ...existing.addons } : {},
     hold: slot.hold,
-    extrasTotal: 0,
+    extrasTotal: existing?.extrasTotal ?? 0,
   };
   stashCurrentSession(draft);
   return draft;
@@ -2033,7 +2036,7 @@ async function beginNextPackageTheme() {
   selectedSlots.value = [];
   await studioStore.loadAddonsForTheme(theme.id);
 
-  paxCount.value = theme.base_pax;
+  paxCount.value = activePackage.value?.basePax || theme.base_pax || 1;
   selectedAddons.value = {};
 
   if (isContinuousPackage.value && selectedChain.value) {
@@ -2346,18 +2349,35 @@ const selectDate = async (dateStr: string) => {
   }, 300);
 };
 
-// Helper to format time from "09:00" to "09:00 AM"
+// Helper to format time from "09:00" or "9:00 AM" to "9:00 AM"
 const formatTimeForDisplay = (time: string): string => {
   if (!time) return "09:00 AM";
-  const parts = time.split(":");
-  if (parts.length < 2) return "09:00 AM";
+  const trimmed = time.trim();
+  const ampmMatch = trimmed.match(/^(\d{1,2}):(\d{2})\s*(AM|PM)$/i);
+  if (ampmMatch) {
+    const hour = parseInt(ampmMatch[1]!, 10);
+    const minutes = ampmMatch[2]!;
+    const ampm = ampmMatch[3]!.toUpperCase();
+    return `${hour}:${minutes} ${ampm}`;
+  }
+  const parts = trimmed.split(":");
+  if (parts.length < 2) return trimmed || "09:00 AM";
   const hours = parts[0] || "09";
-  const minutes = parts[1] || "00";
-  const hour = parseInt(hours);
-  if (isNaN(hour)) return "09:00 AM";
+  const minutes = (parts[1] || "00").slice(0, 2);
+  const hour = parseInt(hours, 10);
+  if (isNaN(hour)) return trimmed || "09:00 AM";
   const ampm = hour >= 12 ? "PM" : "AM";
   const displayHour = hour % 12 || 12;
   return `${displayHour}:${minutes} ${ampm}`;
+};
+
+const formatSlotTimeRange = (
+  slot?: { start?: string; end?: string } | null,
+): string => {
+  if (!slot?.start) return "";
+  const start = formatTimeForDisplay(slot.start);
+  if (!slot.end) return start;
+  return `${start} - ${formatTimeForDisplay(slot.end)}`;
 };
 
 function normalizeHm(time: string): string {
@@ -3368,6 +3388,9 @@ const nextStep = async () => {
       for (const seg of chainWithHolds.chain) {
         const theme = resolveTheme(studioStore.themes, seg.themeId);
         if (!theme) continue;
+        const existing = completedSessions.value.find(
+          (s) => s.sequence === seg.sequence,
+        );
         stashCurrentSession({
           theme,
           sequence: seg.sequence,
@@ -3380,10 +3403,10 @@ const nextStep = async () => {
             price: 0,
             hold: (seg as any).hold,
           },
-          pax: theme.base_pax,
-          addons: {},
+          pax: existing?.pax ?? (activePackage.value?.basePax || theme.base_pax || 1),
+          addons: existing?.addons ? { ...existing.addons } : {},
           hold: (seg as any).hold,
-          extrasTotal: 0,
+          extrasTotal: existing?.extrasTotal ?? 0,
         });
       }
 
@@ -4375,6 +4398,10 @@ type CartDisplayGroup =
       bookingGroupId: string;
       name: string;
       cover: string;
+      basePrice: number;
+      basePax: number;
+      extraPaxPrice: number;
+      paxCount: number;
       items: BookingCartItem[];
       indices: number[];
       total: number;
@@ -4409,6 +4436,7 @@ const cartDisplayGroups = computed((): CartDisplayGroup[] => {
         );
 
       const pkg = studioStore.packages.find((p) => p.id === item.packageId);
+      const total = members.reduce((sum, m) => sum + m.it.total, 0);
       groups.push({
         type: "package",
         key,
@@ -4417,9 +4445,14 @@ const cartDisplayGroups = computed((): CartDisplayGroup[] => {
         name: pkg?.name || t("packages"),
         cover:
           pkg?.images?.[0] || members[0]?.it.theme.images?.[0] || "",
+        basePrice: pkg?.basePrice ?? total,
+        basePax: pkg?.basePax ?? members[0]?.it.theme.base_pax ?? 1,
+        extraPaxPrice:
+          pkg?.extraPaxPrice ?? members[0]?.it.theme.extra_pax_price ?? 0,
+        paxCount: members[0]?.it.pax ?? pkg?.basePax ?? 1,
         items: members.map((m) => m.it),
         indices: members.map((m) => m.i),
-        total: members.reduce((sum, m) => sum + m.it.total, 0),
+        total,
       });
       return;
     }
@@ -4466,6 +4499,64 @@ function sessionExtraPaxCost(session: PackageSessionDraft) {
 
 function sessionAddonLines(session: PackageSessionDraft) {
   return Object.entries(session.addons)
+    .filter(([, qty]) => qty > 0)
+    .map(([id, qty]) => {
+      const addon = studioStore.addons.find((a) => a.id === id);
+      return {
+        id,
+        name: addon?.name || id,
+        qty,
+        total: (addon?.price || 0) * qty,
+      };
+    });
+}
+
+const packageSummaryPax = computed(() => {
+  return (
+    packageSummarySessions.value[0]?.pax || activePackage.value?.basePax || 1
+  );
+});
+
+const packageSummaryExtraPaxCount = computed(() => {
+  if (!activePackage.value) return 0;
+  return Math.max(0, packageSummaryPax.value - (activePackage.value.basePax || 0));
+});
+
+const packageSummaryExtraPaxCost = computed(() => {
+  if (!activePackage.value) return 0;
+  return packageSummaryExtraPaxCount.value * (activePackage.value.extraPaxPrice || 0);
+});
+
+const packageSummaryAddonLines = computed(() => {
+  const primary = packageSummarySessions.value[0];
+  return primary ? sessionAddonLines(primary) : [];
+});
+
+function cartGroupDiscount(group: Extract<CartDisplayGroup, { type: "package" }>) {
+  if (!validatedCoupon.value) return 0;
+  return group.indices.reduce(
+    (sum, idx) =>
+      isCartItemEligibleForCoupon(idx) ? sum + getCartItemDiscount(idx) : sum,
+    0,
+  );
+}
+
+function cartGroupExtraPaxCount(
+  group: Extract<CartDisplayGroup, { type: "package" }>,
+) {
+  return Math.max(0, group.paxCount - (group.basePax || 0));
+}
+
+function cartGroupExtraPaxCost(
+  group: Extract<CartDisplayGroup, { type: "package" }>,
+) {
+  return cartGroupExtraPaxCount(group) * (group.extraPaxPrice || 0);
+}
+
+function cartGroupAddonLines(group: Extract<CartDisplayGroup, { type: "package" }>) {
+  const primary = group.items[0];
+  if (!primary) return [];
+  return Object.entries(primary.addons)
     .filter(([, qty]) => qty > 0)
     .map(([id, qty]) => {
       const addon = studioStore.addons.find((a) => a.id === id);
@@ -5770,6 +5861,95 @@ watch(
 
           <!-- Step 2: Date & Time -->
           <div v-else-if="currentStep === 2" :key="2" class="space-y-8">
+            <div
+              v-if="
+                isPackageMode &&
+                !isContinuousPackage &&
+                currentPackageTheme &&
+                selectedTheme
+              "
+              class="bk-package-set-indicator"
+            >
+              <div class="flex flex-wrap items-center justify-between gap-2">
+                <p class="bk-package-set-badge">
+                  {{
+                    t("packageSetOf")
+                      .replace("{n}", String(currentSequenceIndex + 1))
+                      .replace("{m}", String(packageThemes.length))
+                  }}
+                </p>
+                <span class="text-xs font-medium tabular-nums text-[var(--bk-muted)]">
+                  {{ selectedTheme.duration_minutes }} {{ t("minutes") }}
+                </span>
+              </div>
+              <h2 class="bk-package-set-title">
+                {{ selectedTheme.name }}
+              </h2>
+              <p class="bk-package-set-hint">
+                {{ t("packageSetScheduleHint") }}
+              </p>
+              <div
+                v-if="packageThemes.length > 1"
+                class="bk-locked-schedule-rows mt-3"
+              >
+                <button
+                  v-for="(meta, idx) in packageThemes"
+                  :key="`sep-step2-${meta.themeId}-${meta.sequence}`"
+                  type="button"
+                  class="bk-locked-schedule-row bk-locked-schedule-row--editable"
+                  :class="
+                    idx === currentSequenceIndex
+                      ? 'bk-locked-schedule-row--current'
+                      : completedSessions.some(
+                            (s) => s.sequence === meta.sequence,
+                          )
+                        ? 'bk-locked-schedule-row--done'
+                        : 'bk-locked-schedule-row--upcoming'
+                  "
+                  :disabled="!canEditPackageSet(meta.sequence)"
+                  @click="editPackageSession(meta.sequence)"
+                >
+                  <span class="bk-locked-schedule-name">
+                    {{ meta.sequence }}.
+                    {{
+                      resolveTheme(studioStore.themes, meta.themeId)?.name ||
+                      ""
+                    }}
+                  </span>
+                  <span
+                    v-if="idx === currentSequenceIndex"
+                    class="bk-locked-schedule-status"
+                  >
+                    {{ t("packageSetNow") }}
+                  </span>
+                  <span
+                    v-else-if="
+                      completedSessions.find(
+                        (s) => s.sequence === meta.sequence,
+                      )
+                    "
+                    class="bk-locked-schedule-time"
+                  >
+                    {{
+                      formatDate(
+                        completedSessions.find(
+                          (s) => s.sequence === meta.sequence,
+                        )!.date,
+                      )
+                    }}
+                    ·
+                    {{
+                      formatSlotTimeRange(
+                        completedSessions.find(
+                          (s) => s.sequence === meta.sequence,
+                        )!.slot,
+                      )
+                    }}
+                  </span>
+                </button>
+              </div>
+            </div>
+
             <section
               v-if="showDurationOptionPicker"
               class="space-y-3"
@@ -6638,7 +6818,8 @@ watch(
                         {{ group.name }}
                       </p>
                       <p class="mt-0.5 text-sm font-medium text-[var(--bk-muted)]">
-                        {{ group.items.length }} {{ t("themesInPackage") }}
+                        {{ group.items.length }} {{ t("themesInPackage") }} ·
+                        {{ group.paxCount }} {{ t("pax") }}
                       </p>
                     </div>
                     <div class="flex shrink-0 flex-col items-end gap-1">
@@ -6674,7 +6855,7 @@ watch(
                             {{ formatDate(item.date) }}
                           </p>
                           <p class="text-xs font-semibold tabular-nums text-[var(--bk-text)]">
-                            {{ item.slot.start }} – {{ item.slot.end }}
+                            {{ formatSlotTimeRange(item.slot) }}
                           </p>
                         </div>
                       </div>
@@ -6849,11 +7030,68 @@ watch(
 
             <div
               v-if="isPackageMode && packageSummarySessions.length > 0"
-              class="bk-summary-card space-y-2"
+              class="bk-summary-card space-y-3"
             >
-              <p class="bk-summary-card-label">
-                {{ t("bookingDetails") }}
-              </p>
+              <div class="flex items-start justify-between gap-3">
+                <div class="min-w-0">
+                  <p class="bk-summary-card-label">
+                    {{ t("bookingDetails") }}
+                  </p>
+                  <p class="mt-1 truncate text-sm font-semibold text-neutral-900">
+                    {{ activePackage?.name }}
+                  </p>
+                </div>
+                <span
+                  class="shrink-0 text-sm font-semibold tabular-nums text-neutral-900"
+                >
+                  RM{{ formatPriceWhole(effectiveSingleModeTotal) }}
+                </span>
+              </div>
+
+              <div class="space-y-2">
+                <div
+                  v-for="session in packageSummarySessions"
+                  :key="`cust-pkg-${session.sequence}`"
+                  class="flex items-center justify-between gap-3 rounded-xl border border-[#E5E0D5] bg-white px-3 py-2.5"
+                >
+                  <div class="min-w-0 flex-1">
+                    <div class="flex items-center gap-2">
+                      <span
+                        class="flex size-5 shrink-0 items-center justify-center rounded-full bg-neutral-100 text-[10px] font-semibold text-neutral-600"
+                      >
+                        {{ session.sequence }}
+                      </span>
+                      <span class="truncate text-sm font-semibold text-neutral-900">
+                        {{ session.theme.name }}
+                      </span>
+                    </div>
+                    <div
+                      class="mt-1.5 flex flex-wrap items-center gap-x-3 gap-y-1 pl-7 text-xs text-neutral-500"
+                    >
+                      <span class="inline-flex items-center gap-1">
+                        <Calendar class="h-3.5 w-3.5 shrink-0 text-neutral-400" />
+                        {{ formatDate(session.date) }}
+                      </span>
+                      <span
+                        class="inline-flex items-center gap-1 font-medium tabular-nums text-neutral-700"
+                      >
+                        <Clock class="h-3.5 w-3.5 shrink-0 text-neutral-400" />
+                        {{ formatSlotTimeRange(session.slot) }}
+                      </span>
+                    </div>
+                  </div>
+                  <button
+                    v-if="!isContinuousPackage"
+                    type="button"
+                    class="flex shrink-0 items-center gap-1 rounded-lg px-2 py-1 text-xs font-medium text-neutral-600 transition-colors hover:bg-neutral-100 hover:text-neutral-900"
+                    @click="editPackageSession(session.sequence)"
+                  >
+                    {{ t("editDetails") }}
+                    <Pencil class="h-3.5 w-3.5" />
+                  </button>
+                </div>
+              </div>
+
               <button
                 type="button"
                 class="flex w-full items-center justify-between gap-3 rounded-xl border border-[#E5E0D5] bg-white px-3 py-2.5 text-left transition-colors hover:border-neutral-900"
@@ -6864,45 +7102,15 @@ watch(
                     {{ t("packagePaxTitle") }}
                   </span>
                   <span class="mt-0.5 block text-xs text-neutral-500">
-                    {{ packageSummarySessions[0]?.pax || 0 }} {{ t("pax") }}
-                    <template
-                      v-if="
-                        sessionAddonLines(packageSummarySessions[0]!).length > 0
-                      "
-                    >
+                    {{ packageSummaryPax }} {{ t("pax") }}
+                    <template v-if="packageSummaryAddonLines.length > 0">
                       ·
                       {{
-                        sessionAddonLines(packageSummarySessions[0]!).length
+                        packageSummaryAddonLines
+                          .map((line) => `${line.name} x${line.qty}`)
+                          .join(", ")
                       }}
-                      {{ t("addOns") }}
                     </template>
-                  </span>
-                </span>
-                <span
-                  class="flex shrink-0 items-center gap-1 text-xs font-medium text-neutral-500"
-                >
-                  {{ t("editDetails") }}
-                  <Pencil class="h-3.5 w-3.5" />
-                </span>
-              </button>
-              <button
-                v-for="session in packageSummarySessions"
-                :key="`cust-pkg-${session.sequence}`"
-                type="button"
-                class="flex w-full items-center justify-between gap-3 rounded-xl border border-[#E5E0D5] bg-white px-3 py-2.5 text-left transition-colors hover:border-neutral-900"
-                @click="editPackageSession(session.sequence)"
-              >
-                <span class="min-w-0">
-                  <span class="block text-sm font-semibold text-neutral-900">
-                    {{ session.sequence }}. {{ session.theme.name }}
-                  </span>
-                  <span class="mt-0.5 block text-xs text-neutral-500">
-                    {{ formatDate(session.date) }}
-                    ·
-                    {{
-                      formatTimeForDisplay(session.slot?.start) ||
-                      session.slot?.start
-                    }}
                   </span>
                 </span>
                 <span
@@ -7350,27 +7558,28 @@ watch(
                           </h4>
                           <p class="mt-0.5 text-xs text-neutral-500">
                             {{ group.items.length }}
-                            {{ t("themesInPackage") }}
+                            {{ t("themesInPackage") }} · {{ group.paxCount }}
+                            {{ t("pax") }}
                           </p>
                         </div>
                         <span
                           class="shrink-0 text-[15px] font-semibold tabular-nums sm:text-base"
                         >
-                          RM{{ formatPriceWhole(group.total) }}
+                          RM{{ formatPriceWhole(group.basePrice) }}
                         </span>
                       </div>
                     </div>
                   </div>
 
-                  <div
-                    v-for="(item, memberIdx) in group.items"
-                    :key="item.id"
-                    class="rounded-xl border border-[#E5E0D5] px-3 py-3"
-                  >
-                    <div class="flex items-start justify-between gap-3">
-                      <div class="flex min-w-0 items-center gap-2">
+                  <div class="mt-3 space-y-2">
+                    <div
+                      v-for="item in group.items"
+                      :key="item.id"
+                      class="rounded-xl border border-[#E5E0D5] bg-white px-3 py-2.5"
+                    >
+                      <div class="flex items-center gap-2">
                         <span
-                          class="flex size-5 shrink-0 items-center justify-center rounded-full bg-neutral-100 text-[10px] font-semibold text-neutral-500"
+                          class="flex size-5 shrink-0 items-center justify-center rounded-full bg-neutral-100 text-[10px] font-semibold text-neutral-600"
                         >
                           {{ item.packageSequence }}
                         </span>
@@ -7378,97 +7587,74 @@ watch(
                           {{ item.theme.name }}
                         </h4>
                       </div>
-                    </div>
-                    <div class="mt-2 space-y-1.5 text-sm font-medium text-neutral-500">
-                      <p>{{ formatDate(item.date) }}</p>
-                      <p class="font-semibold tabular-nums text-neutral-900">
-                        {{ item.slot.start }} - {{ item.slot.end }}
-                      </p>
-                    </div>
-                    <div
-                      v-if="
-                        Math.max(0, item.pax - (item.theme.base_pax || 0)) >
-                          0 ||
-                        Object.values(item.addons).some((v) => v > 0)
-                      "
-                      class="bk-summary-extras"
-                    >
                       <div
-                        v-if="
-                          Math.max(0, item.pax - (item.theme.base_pax || 0)) > 0
-                        "
-                        class="bk-summary-extra-row"
+                        class="mt-1.5 flex flex-wrap items-center gap-x-3 gap-y-1 pl-7 text-xs font-medium text-neutral-500"
                       >
-                        <span class="text-neutral-500">
-                          + {{ t("extraPaxLabel") }} (x{{
-                            Math.max(0, item.pax - (item.theme.base_pax || 0))
-                          }})
+                        <span class="inline-flex items-center gap-1.5">
+                          <Calendar class="h-3.5 w-3.5 shrink-0 text-neutral-400" />
+                          {{ formatDate(item.date) }}
                         </span>
-                        <span class="font-medium tabular-nums text-neutral-900">
-                          +RM{{
-                            formatPriceWhole(
-                              Math.max(
-                                0,
-                                item.pax - (item.theme.base_pax || 0),
-                              ) * item.theme.extra_pax_price,
-                            )
-                          }}
+                        <span
+                          class="inline-flex items-center gap-1.5 font-semibold tabular-nums text-neutral-900"
+                        >
+                          <Clock class="h-3.5 w-3.5 shrink-0 text-neutral-400" />
+                          {{ formatSlotTimeRange(item.slot) }}
                         </span>
                       </div>
-                      <template v-for="(qty, id) in item.addons" :key="id">
-                        <div
-                          v-if="
-                            qty > 0 &&
-                            studioStore.addons.find((a) => a.id === id)
-                          "
-                          class="bk-summary-extra-row"
-                        >
-                          <span class="text-neutral-500">
-                            +
-                            {{
-                              studioStore.addons.find((a) => a.id === id)
-                                ?.name
-                            }}
-                            (x{{ qty }})
-                          </span>
-                          <span class="font-medium tabular-nums text-neutral-900">
-                            +RM{{
-                              formatPriceWhole(
-                                (studioStore.addons.find((a) => a.id === id)
-                                  ?.price || 0) * qty,
-                              )
-                            }}
-                          </span>
-                        </div>
-                      </template>
+                    </div>
+                  </div>
+
+                  <div class="bk-summary-extras">
+                    <div class="bk-summary-extra-row">
+                      <span class="text-neutral-500">
+                        {{ t("paxCount") }}
+                      </span>
+                      <span class="font-medium tabular-nums text-neutral-900">
+                        {{ group.paxCount }} {{ t("pax") }}
+                      </span>
                     </div>
                     <div
-                      v-if="
-                        validatedCoupon &&
-                        isCartItemEligibleForCoupon(
-                          group.indices[memberIdx]!,
-                        ) &&
-                        getCartItemDiscount(group.indices[memberIdx]!) > 0
-                      "
-                      class="mt-3 flex items-center justify-between rounded-lg border-t border-green-100 bg-green-50/50 px-2 py-2 pt-3"
+                      v-if="cartGroupExtraPaxCost(group) > 0"
+                      class="bk-summary-extra-row"
                     >
-                      <span
-                        class="flex items-center gap-1 text-xs font-medium text-green-700"
-                      >
-                        <Ticket class="h-3 w-3" />
-                        {{ t("discountApplied") }} ({{
-                          validatedCoupon.code
+                      <span class="text-neutral-500">
+                        + {{ t("extraPaxLabel") }} (x{{
+                          cartGroupExtraPaxCount(group)
                         }})
                       </span>
-                      <span class="text-sm font-medium text-green-600">
-                        -RM{{
-                          formatPriceWhole(
-                            getCartItemDiscount(group.indices[memberIdx]!),
-                          )
-                        }}
+                      <span class="font-medium tabular-nums text-neutral-900">
+                        +RM{{ formatPriceWhole(cartGroupExtraPaxCost(group)) }}
+                      </span>
+                    </div>
+                    <div
+                      v-for="line in cartGroupAddonLines(group)"
+                      :key="line.id"
+                      class="bk-summary-extra-row"
+                    >
+                      <span class="text-neutral-500">
+                        + {{ line.name }} (x{{ line.qty }})
+                      </span>
+                      <span class="font-medium tabular-nums text-neutral-900">
+                        +RM{{ formatPriceWhole(line.total) }}
                       </span>
                     </div>
                   </div>
+
+                  <div
+                    v-if="validatedCoupon && cartGroupDiscount(group) > 0"
+                    class="flex items-center justify-between rounded-lg border-t border-green-100 bg-green-50/50 px-2 py-2"
+                  >
+                    <span
+                      class="flex items-center gap-1 text-xs font-medium text-green-700"
+                    >
+                      <Ticket class="h-3 w-3" />
+                      {{ t("discountApplied") }} ({{ validatedCoupon.code }})
+                    </span>
+                    <span class="text-sm font-medium tabular-nums text-green-600">
+                      -RM{{ formatPriceWhole(cartGroupDiscount(group)) }}
+                    </span>
+                  </div>
+
                   <div
                     class="flex items-center justify-between border-t border-neutral-100 pt-3"
                   >
@@ -7476,15 +7662,7 @@ watch(
                       {{ t("total") || "Total" }}
                     </span>
                     <span class="font-semibold tabular-nums text-neutral-900">
-                      RM{{
-                        formatPriceWhole(
-                          group.total -
-                            group.indices.reduce(
-                              (sum, idx) => sum + getCartItemDiscount(idx),
-                              0,
-                            ),
-                        )
-                      }}
+                      RM{{ formatPriceWhole(group.total - cartGroupDiscount(group)) }}
                     </span>
                   </div>
                 </template>
@@ -8050,7 +8228,8 @@ watch(
                         </h4>
                         <p class="mt-0.5 text-xs text-neutral-500">
                           {{ packageSummarySessions.length }}
-                          {{ t("themesInPackage") }}
+                          {{ t("themesInPackage") }} · {{ packageSummaryPax }}
+                          {{ t("pax") }}
                         </p>
                       </div>
                       <span
@@ -8062,77 +8241,92 @@ watch(
                   </div>
                 </div>
 
-                <div
-                  v-for="session in packageSummarySessions"
-                  :key="session.sequence"
-                  class="mt-3 rounded-xl border border-[#E5E0D5] px-3 py-3"
-                >
-                  <div class="flex items-start justify-between gap-3">
-                    <div class="flex min-w-0 items-center gap-2">
-                      <span
-                        class="flex size-5 shrink-0 items-center justify-center rounded-full bg-neutral-100 text-[10px] font-semibold text-neutral-500"
-                      >
-                        {{ session.sequence }}
-                      </span>
-                      <h4 class="bk-title truncate text-sm sm:text-[15px]">
-                        {{ session.theme.name }}
-                      </h4>
-                    </div>
-                    <button
-                      type="button"
-                      class="bk-summary-edit !h-8 !w-8"
-                      :aria-label="t('change')"
-                      @click="editPackageSession(session.sequence)"
-                    >
-                      <Pencil class="h-3.5 w-3.5" />
-                    </button>
-                  </div>
-                  <div class="mt-2 space-y-1.5">
-                    <p
-                      class="flex items-center gap-2 text-sm font-medium text-neutral-500"
-                    >
-                      <Calendar class="h-3.5 w-3.5 shrink-0 text-neutral-400" />
-                      {{ formatDate(session.date) }}
-                    </p>
-                    <p class="text-sm font-semibold tabular-nums text-neutral-900">
-                      {{ session.slot?.start }} - {{ session.slot?.end }}
-                    </p>
-                  </div>
-
+                <div class="mt-3 space-y-2">
                   <div
-                    v-if="
-                      sessionExtraPaxCost(session) > 0 ||
-                      sessionAddonLines(session).length > 0
-                    "
-                    class="bk-summary-extras"
+                    v-for="session in packageSummarySessions"
+                    :key="session.sequence"
+                    class="rounded-xl border border-[#E5E0D5] bg-white px-3 py-2.5"
                   >
-                    <div
-                      v-if="sessionExtraPaxCost(session) > 0"
-                      class="bk-summary-extra-row"
-                    >
-                      <span class="text-neutral-500">
-                        + {{ t("extraPaxLabel") }} (x{{
-                          session.pax - (session.theme.base_pax || 0)
-                        }})
-                      </span>
-                      <span class="font-medium tabular-nums text-neutral-900"
-                        >+RM{{
-                          formatPriceWhole(sessionExtraPaxCost(session))
-                        }}</span
+                    <div class="flex items-center justify-between gap-3">
+                      <div class="flex min-w-0 items-center gap-2">
+                        <span
+                          class="flex size-5 shrink-0 items-center justify-center rounded-full bg-neutral-100 text-[10px] font-semibold text-neutral-600"
+                        >
+                          {{ session.sequence }}
+                        </span>
+                        <h4 class="bk-title truncate text-sm sm:text-[15px]">
+                          {{ session.theme.name }}
+                        </h4>
+                      </div>
+                      <button
+                        v-if="!isContinuousPackage"
+                        type="button"
+                        class="bk-summary-edit !h-7 !w-7"
+                        :aria-label="t('change')"
+                        @click="editPackageSession(session.sequence)"
                       >
+                        <Pencil class="h-3.5 w-3.5" />
+                      </button>
                     </div>
                     <div
-                      v-for="line in sessionAddonLines(session)"
-                      :key="line.id"
-                      class="bk-summary-extra-row"
+                      class="mt-1.5 flex flex-wrap items-center gap-x-3 gap-y-1 pl-7 text-xs font-medium text-neutral-500"
                     >
-                      <span class="text-neutral-500">
-                        + {{ line.name }} (x{{ line.qty }})
+                      <span class="inline-flex items-center gap-1.5">
+                        <Calendar class="h-3.5 w-3.5 shrink-0 text-neutral-400" />
+                        {{ formatDate(session.date) }}
                       </span>
-                      <span class="font-medium tabular-nums text-neutral-900"
-                        >+RM{{ formatPriceWhole(line.total) }}</span
+                      <span
+                        class="inline-flex items-center gap-1.5 font-semibold tabular-nums text-neutral-900"
                       >
+                        <Clock class="h-3.5 w-3.5 shrink-0 text-neutral-400" />
+                        {{ formatSlotTimeRange(session.slot) }}
+                      </span>
                     </div>
+                  </div>
+                </div>
+
+                <div class="bk-summary-extras mt-3">
+                  <div class="bk-summary-extra-row items-center">
+                    <span class="text-neutral-500">
+                      {{ t("paxCount") }}
+                    </span>
+                    <div class="flex items-center gap-2">
+                      <span class="font-medium tabular-nums text-neutral-900">
+                        {{ packageSummaryPax }} {{ t("pax") }}
+                      </span>
+                      <button
+                        type="button"
+                        class="inline-flex items-center gap-1 text-xs font-medium text-neutral-500 transition-colors hover:text-neutral-900"
+                        @click="editPackageDetailsFromSummary"
+                      >
+                        <Pencil class="h-3 w-3" />
+                      </button>
+                    </div>
+                  </div>
+                  <div
+                    v-if="packageSummaryExtraPaxCost > 0"
+                    class="bk-summary-extra-row"
+                  >
+                    <span class="text-neutral-500">
+                      + {{ t("extraPaxLabel") }} (x{{
+                        packageSummaryExtraPaxCount
+                      }})
+                    </span>
+                    <span class="font-medium tabular-nums text-neutral-900">
+                      +RM{{ formatPriceWhole(packageSummaryExtraPaxCost) }}
+                    </span>
+                  </div>
+                  <div
+                    v-for="line in packageSummaryAddonLines"
+                    :key="line.id"
+                    class="bk-summary-extra-row"
+                  >
+                    <span class="text-neutral-500">
+                      + {{ line.name }} (x{{ line.qty }})
+                    </span>
+                    <span class="font-medium tabular-nums text-neutral-900">
+                      +RM{{ formatPriceWhole(line.total) }}
+                    </span>
                   </div>
                 </div>
               </template>

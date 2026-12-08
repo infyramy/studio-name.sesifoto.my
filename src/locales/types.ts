@@ -67,6 +67,7 @@ export type TranslationKey =
   | "maxPaxReached"
   | "packageChainBreak"
   | "packageSetOf"
+  | "packageSetScheduleHint"
   | "packageSetPaxHint"
   | "packagePaxTitle"
   | "packageContinueToSet"

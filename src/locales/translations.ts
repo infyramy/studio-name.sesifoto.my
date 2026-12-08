@@ -74,6 +74,7 @@ export const translationsBM: Translations = {
   maxPaxReached: "Maksimum {n} pax",
   packageChainBreak: "{n} min rehat antara set",
   packageSetOf: "Set {n} daripada {m}",
+  packageSetScheduleHint: "Pilih tarikh dan slot masa untuk set ini.",
   packageSetPaxHint:
     "Pax & tambahan untuk seluruh pakej (sekali sahaja), bukan setiap set.",
   packagePaxTitle: "Pax & tambahan pakej",
@@ -614,6 +615,7 @@ export const translationsEN: Translations = {
   maxPaxReached: "Max {n} pax",
   packageChainBreak: "{n} min transition between sets",
   packageSetOf: "Set {n} of {m}",
+  packageSetScheduleHint: "Choose the date and time slot for this set.",
   packageSetPaxHint:
     "Pax & add-ons apply once for the whole package, not per set.",
   packagePaxTitle: "Package pax & add-ons",
