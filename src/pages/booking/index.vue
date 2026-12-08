@@ -882,6 +882,50 @@ const themeDisplayDurationMinutes = computed(
     0,
 );
 
+const themeEffectiveBasePax = computed(() => {
+  const theme = selectedTheme.value;
+  if (!theme) return 1;
+  if (theme.pax_by_duration && selectedDurationOption.value?.base_pax != null) {
+    return selectedDurationOption.value.base_pax;
+  }
+  return theme.base_pax || 1;
+});
+
+function durationOptionDisplayLabel(
+  opt: Pick<ThemeDurationOption, "name" | "duration_minutes">,
+): string {
+  const trimmed = opt.name?.trim();
+  if (trimmed) return trimmed;
+  return `${opt.duration_minutes} ${t("minutes")}`;
+}
+
+function cartItemDurationOption(item: BookingCartItem): ThemeDurationOption | null {
+  const opts = item.theme.duration_options;
+  if (!opts?.length) return null;
+  if (item.durationOptionId) {
+    return opts.find((o) => o.id === item.durationOptionId) ?? null;
+  }
+  return opts.find((o) => o.is_default) ?? opts[0] ?? null;
+}
+
+function cartItemBasePax(item: BookingCartItem): number {
+  const opt = cartItemDurationOption(item);
+  if (item.theme.pax_by_duration && opt?.base_pax != null) {
+    return opt.base_pax;
+  }
+  return item.theme.base_pax || 1;
+}
+
+function cartItemBasePrice(item: BookingCartItem): number {
+  return cartItemDurationOption(item)?.base_price ?? item.theme.base_price;
+}
+
+function cartItemDurationLabel(item: BookingCartItem): string {
+  const opt = cartItemDurationOption(item);
+  if (opt) return durationOptionDisplayLabel(opt);
+  return `${item.theme.duration_minutes} ${t("minutes")}`;
+}
+
 function clearDateAndSlotSelection() {
   selectedDate.value = null;
   selectedSlot.value = null;
@@ -896,6 +940,9 @@ function clearDateAndSlotSelection() {
 async function selectDurationOption(optionId: string) {
   if (selectedDurationOptionId.value === optionId) return;
   selectedDurationOptionId.value = optionId;
+  if (selectedTheme.value?.pax_by_duration) {
+    paxCount.value = themeEffectiveBasePax.value;
+  }
   clearDateAndSlotSelection();
   await fetchAvailableDates();
 }
@@ -988,6 +1035,11 @@ const openGallery = (theme: Theme) => {
       });
     }
 
+    const sortedOpts = [...(theme.duration_options ?? [])].sort(
+      (a, b) => a.sort_order - b.sort_order,
+    );
+    const hasMultiDuration = sortedOpts.length > 1;
+
     galleryState.value = {
       show: true,
       images: theme.images,
@@ -995,8 +1047,23 @@ const openGallery = (theme: Theme) => {
       title: theme.name,
       description: theme.description_long || theme.description_short,
       metaItems,
-      includesLabel: "",
-      includesItems: [],
+      includesLabel: hasMultiDuration ? t("duration") : "",
+      includesItems: hasMultiDuration
+        ? sortedOpts.map((opt) => ({
+            name: durationOptionDisplayLabel(opt),
+            detail: [
+              opt.name?.trim()
+                ? `${opt.duration_minutes} ${t("minutes")}`
+                : "",
+              theme.pax_by_duration && opt.base_pax != null
+                ? `${opt.base_pax} ${t("pax")}`
+                : "",
+              `RM${formatPriceWhole(opt.base_price)}`,
+            ]
+              .filter(Boolean)
+              .join(" · "),
+          }))
+        : [],
     };
   }
 };
@@ -1601,7 +1668,7 @@ const selectTheme = (theme: Theme) => {
   showSessionOrderDrawer.value = false;
   selectedTheme.value = theme;
   selectedDurationOptionId.value = defaultDurationOptionIdForTheme(theme);
-  paxCount.value = theme.base_pax; // Reset/Set to base pax
+  paxCount.value = themeEffectiveBasePax.value; // Reset/Set to base pax
   selectedDate.value = null; // Reset date
   selectedSlot.value = null; // Reset slot
   selectedSlots.value = []; // Reset multi-slot selection
@@ -1847,6 +1914,15 @@ async function enterPackageDetailsStep() {
   await studioStore.loadAddonsForTheme(theme.id);
 
   const existing = completedSessions.value.find((s) => s.sequence === 1);
+  if (existing) {
+    selectedDate.value = existing.date;
+    selectedSlot.value = existing.slot;
+    confirmedSlot.value = existing.slot;
+    if (existing.hold?.expiresAt) {
+      holdExpiresAt.value = new Date(existing.hold.expiresAt);
+      startHoldCountdown();
+    }
+  }
   paxCount.value =
     existing?.pax || activePackage.value?.basePax || theme.base_pax || 1;
   selectedAddons.value = existing?.addons ? { ...existing.addons } : {};
@@ -2936,7 +3012,7 @@ const addToCart = async () => {
       // Calculate item total with date price modifier
       const extraPax = Math.max(
         0,
-        paxCount.value - (selectedTheme.value.base_pax || 0),
+        paxCount.value - themeEffectiveBasePax.value,
       );
       const extraPaxCost = extraPax * selectedTheme.value.extra_pax_price;
 
@@ -4086,11 +4162,12 @@ const maxPax = computed(() => {
   // If strictMaxPeople is true, max is base_pax (no extra pax allowed)
   // If strictMaxPeople is false, max is max_total_people
   if (selectedTheme.value.strict_max_people) {
-    return selectedTheme.value.base_pax || 1;
+    return themeEffectiveBasePax.value;
   }
 
-  return (
-    selectedTheme.value.max_total_people || selectedTheme.value.base_pax || 1
+  return Math.max(
+    themeEffectiveBasePax.value,
+    selectedTheme.value.max_total_people || themeEffectiveBasePax.value,
   );
 });
 
@@ -4105,10 +4182,32 @@ const extraPaxCost = computed(() => {
   if (!selectedTheme.value) return 0;
   const extra = Math.max(
     0,
-    paxCount.value - (selectedTheme.value.base_pax || 0),
+    paxCount.value - themeEffectiveBasePax.value,
   );
   return extra * selectedTheme.value.extra_pax_price;
 });
+
+function clampPaxValue(raw: number): number {
+  const cap = Math.max(1, maxPax.value || 1);
+  if (!Number.isFinite(raw)) return Math.min(Math.max(1, paxCount.value), cap);
+  return Math.min(Math.max(1, Math.round(raw)), cap);
+}
+
+function onPaxInput(event: Event) {
+  const value = (event.target as HTMLInputElement).value;
+  if (value === "") return;
+  const parsed = Number(value);
+  if (!Number.isFinite(parsed)) return;
+  paxCount.value = clampPaxValue(parsed);
+}
+
+function commitPaxInput(event: Event) {
+  const input = event.target as HTMLInputElement;
+  const parsed = Number(input.value);
+  const clamped = input.value === "" ? 1 : clampPaxValue(parsed);
+  paxCount.value = clamped;
+  input.value = String(clamped);
+}
 
 const addonsTotal = computed(() => {
   let total = 0;
@@ -4262,6 +4361,9 @@ const subtotalBeforeDiscount = computed(() => {
 
 const packageSummarySessions = computed(() => {
   if (!isPackageMode.value) return [];
+  if (currentStep.value > 3 && completedSessions.value.length > 0) {
+    return [...completedSessions.value].sort((a, b) => a.sequence - b.sequence);
+  }
   return allSessionsIncludingCurrent(buildCurrentPackageDraft());
 });
 
@@ -5675,7 +5777,7 @@ watch(
               <h2 class="bk-title text-sm">
                 {{ t("duration") }}
               </h2>
-              <div class="flex flex-wrap gap-2">
+              <div class="bk-duration-grid">
                 <button
                   v-for="opt in activeDurationOptions"
                   :key="opt.id"
@@ -5683,21 +5785,56 @@ watch(
                   :aria-pressed="
                     selectedDurationOption?.id === opt.id ? 'true' : 'false'
                   "
-                  class="bk-slot-chip !min-h-0 !flex-row gap-1.5 px-3 py-2 text-xs sm:text-sm"
+                  class="bk-duration-card"
                   :class="
                     selectedDurationOption?.id === opt.id
-                      ? 'bk-slot-chip--selected'
-                      : 'bk-slot-chip--idle'
+                      ? 'bk-duration-card--selected'
+                      : 'bk-duration-card--idle'
                   "
                   @click="selectDurationOption(opt.id)"
                 >
-                  <span
-                    >{{ opt.duration_minutes }} {{ t("minutes") }}</span
+                  <div class="flex items-baseline gap-2">
+                    <span class="text-xs font-semibold sm:text-[13px]">
+                      {{ durationOptionDisplayLabel(opt) }}
+                    </span>
+                    <span
+                      class="text-xs font-semibold tabular-nums"
+                      :class="
+                        selectedDurationOption?.id === opt.id
+                          ? 'text-white/90'
+                          : 'text-[var(--bk-muted)]'
+                      "
+                    >
+                      RM{{ formatPriceWhole(opt.base_price) }}
+                    </span>
+                  </div>
+                  <p
+                    v-if="
+                      opt.name?.trim() ||
+                      (selectedTheme?.pax_by_duration && opt.base_pax != null)
+                    "
+                    class="bk-duration-card-sub"
                   >
-                  <span aria-hidden="true">·</span>
-                  <span class="tabular-nums"
-                    >RM{{ formatPriceWhole(opt.base_price) }}</span
-                  >
+                    <template v-if="opt.name?.trim()">
+                      {{ opt.duration_minutes }} {{ t("minutes") }}
+                    </template>
+                    <template
+                      v-if="
+                        opt.name?.trim() &&
+                        selectedTheme?.pax_by_duration &&
+                        opt.base_pax != null
+                      "
+                    >
+                      ·
+                    </template>
+                    <template
+                      v-if="
+                        selectedTheme?.pax_by_duration && opt.base_pax != null
+                      "
+                    >
+                      {{ opt.base_pax }} {{ t("pax") }}
+                    </template>
+                  </p>
                 </button>
               </div>
             </section>
@@ -6137,7 +6274,7 @@ watch(
                     v-if="
                       isPackageMode
                         ? activePackage?.basePax
-                        : selectedTheme?.base_pax
+                        : themeEffectiveBasePax
                     "
                     class="mt-1 text-xs font-medium text-neutral-400"
                   >
@@ -6147,7 +6284,7 @@ watch(
                         String(
                           isPackageMode
                             ? activePackage!.basePax
-                            : selectedTheme!.base_pax,
+                            : themeEffectiveBasePax,
                         ),
                       )
                     }}
@@ -6168,26 +6305,42 @@ watch(
                         )
                       }}/{{ t("extraPaxLabel").toLowerCase() }}
                     </template>
+                    <template v-if="paxCount >= maxPax">
+                      · {{ t("maxPaxReached").replace("{n}", String(maxPax)) }}
+                    </template>
                   </p>
                 </div>
 
-                <div class="bk-stepper-pill shrink-0">
+                <div class="bk-stepper-pill bk-stepper-pill--pax shrink-0">
                   <button
                     type="button"
                     :disabled="paxCount <= 1"
                     :aria-label="`${t('paxCount')} -1`"
                     @click="paxCount > 1 ? paxCount-- : null"
+                    @dblclick.prevent
                   >
-                    <Minus class="h-3.5 w-3.5" />
+                    <Minus class="h-4 w-4 sm:h-3.5 sm:w-3.5" />
                   </button>
-                  <span class="bk-stepper-pill-value">{{ paxCount }}</span>
+                  <input
+                    type="number"
+                    inputmode="numeric"
+                    :min="1"
+                    :max="maxPax"
+                    :value="paxCount"
+                    :aria-label="t('paxCount')"
+                    class="bk-stepper-pill-input"
+                    @input="onPaxInput"
+                    @blur="commitPaxInput"
+                    @keydown.enter.prevent="($event.target as HTMLInputElement).blur()"
+                  />
                   <button
                     type="button"
                     :disabled="paxCount >= maxPax"
                     :aria-label="`${t('paxCount')} +1`"
                     @click="paxCount < maxPax ? paxCount++ : null"
+                    @dblclick.prevent
                   >
-                    <Plus class="h-3.5 w-3.5" />
+                    <Plus class="h-4 w-4 sm:h-3.5 sm:w-3.5" />
                   </button>
                 </div>
               </div>
@@ -6201,7 +6354,7 @@ watch(
                     paxCount -
                     (isPackageMode
                       ? activePackage?.basePax || 0
-                      : selectedTheme?.base_pax || 0)
+                      : themeEffectiveBasePax)
                   }}
                   {{ t("extraPaxLabel") }} · RM{{
                     formatPriceWhole(
@@ -6550,6 +6703,15 @@ watch(
                       <p class="text-[15px] font-semibold text-[var(--bk-text)] sm:text-base">
                         {{ group.item.theme.name }}
                       </p>
+                      <p
+                        v-if="
+                          (group.item.theme.duration_options?.length ?? 0) > 1 ||
+                          cartItemDurationOption(group.item)?.name?.trim()
+                        "
+                        class="mt-0.5 text-xs font-medium text-[var(--bk-muted)]"
+                      >
+                        {{ cartItemDurationLabel(group.item) }}
+                      </p>
                       <p class="mt-0.5 text-sm font-medium text-[var(--bk-muted)]">
                         {{ formatDate(group.item.date) }}
                       </p>
@@ -6597,11 +6759,11 @@ watch(
                   >
                     <div class="flex justify-between gap-4">
                       <dt>
-                        {{ t("setPrice") }} ({{ group.item.theme.base_pax }}
+                        {{ t("setPrice") }} ({{ cartItemBasePax(group.item) }}
                         {{ t("pax") }})
                       </dt>
                       <dd class="font-semibold tabular-nums text-[var(--bk-text)]">
-                        RM{{ formatPriceWhole(group.item.theme.base_price) }}
+                        RM{{ formatPriceWhole(cartItemBasePrice(group.item)) }}
                       </dd>
                     </div>
 
@@ -6609,7 +6771,7 @@ watch(
                       v-if="
                         Math.max(
                           0,
-                          group.item.pax - (group.item.theme.base_pax || 0),
+                          group.item.pax - cartItemBasePax(group.item),
                         ) > 0
                       "
                       class="flex justify-between gap-4"
@@ -6618,7 +6780,7 @@ watch(
                         {{ t("extraPaxLabel") }} ×{{
                           Math.max(
                             0,
-                            group.item.pax - (group.item.theme.base_pax || 0),
+                            group.item.pax - cartItemBasePax(group.item),
                           )
                         }}
                       </dt>
@@ -6627,7 +6789,7 @@ watch(
                           formatPriceWhole(
                             Math.max(
                               0,
-                              group.item.pax - (group.item.theme.base_pax || 0),
+                              group.item.pax - cartItemBasePax(group.item),
                             ) * group.item.theme.extra_pax_price,
                           )
                         }}
@@ -7364,11 +7526,21 @@ watch(
                           class="shrink-0 text-[15px] font-semibold tabular-nums sm:text-base"
                         >
                           RM{{
-                            formatPriceWhole(group.item.theme.base_price)
+                            formatPriceWhole(cartItemBasePrice(group.item))
                           }}
                         </span>
                       </div>
                       <div class="space-y-1.5 text-sm font-medium text-neutral-500">
+                        <p
+                          v-if="
+                            (group.item.theme.duration_options?.length ?? 0) >
+                              1 ||
+                            cartItemDurationOption(group.item)?.name?.trim()
+                          "
+                          class="text-xs font-medium text-neutral-500"
+                        >
+                          {{ cartItemDurationLabel(group.item) }}
+                        </p>
                         <p>{{ formatDate(group.item.date) }}</p>
                         <p class="font-semibold tabular-nums text-neutral-900">
                           {{ group.item.slot.start }} -
@@ -7382,7 +7554,7 @@ watch(
                     v-if="
                       Math.max(
                         0,
-                        group.item.pax - (group.item.theme.base_pax || 0),
+                        group.item.pax - cartItemBasePax(group.item),
                       ) > 0 ||
                       Object.values(group.item.addons).some((v) => v > 0)
                     "
@@ -7392,7 +7564,7 @@ watch(
                       v-if="
                         Math.max(
                           0,
-                          group.item.pax - (group.item.theme.base_pax || 0),
+                          group.item.pax - cartItemBasePax(group.item),
                         ) > 0
                       "
                       class="bk-summary-extra-row"
@@ -7401,7 +7573,7 @@ watch(
                         + {{ t("extraPaxLabel") }} (x{{
                           Math.max(
                             0,
-                            group.item.pax - (group.item.theme.base_pax || 0),
+                            group.item.pax - cartItemBasePax(group.item),
                           )
                         }})
                       </span>
@@ -7410,8 +7582,7 @@ watch(
                           formatPriceWhole(
                             Math.max(
                               0,
-                              group.item.pax -
-                                (group.item.theme.base_pax || 0),
+                              group.item.pax - cartItemBasePax(group.item),
                             ) * group.item.theme.extra_pax_price,
                           )
                         }}
@@ -7996,6 +8167,16 @@ watch(
                     </div>
                     <div class="mt-1 space-y-2">
                       <p
+                        v-if="
+                          selectedDurationOption &&
+                          (showDurationOptionPicker ||
+                            selectedDurationOption.name?.trim())
+                        "
+                        class="text-xs font-medium text-neutral-500"
+                      >
+                        {{ durationOptionDisplayLabel(selectedDurationOption) }}
+                      </p>
+                      <p
                         class="flex items-center gap-2 text-sm font-medium text-neutral-500"
                       >
                         <Calendar class="h-4 w-4 shrink-0 text-neutral-400" />
@@ -8058,7 +8239,7 @@ watch(
                   <div v-if="extraPaxCost > 0" class="bk-summary-extra-row">
                     <span class="text-neutral-500">
                       + {{ t("extraPaxLabel") }} (x{{
-                        paxCount - (selectedTheme!.base_pax || 0)
+                        paxCount - themeEffectiveBasePax
                       }})
                     </span>
                     <span class="font-medium tabular-nums text-neutral-900"

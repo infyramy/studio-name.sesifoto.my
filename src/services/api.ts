@@ -90,6 +90,7 @@ const transformTheme = (data: any): Theme => ({
   popular: Boolean(data.popular ?? data.isPopular),
   base_price: data.basePrice,
   base_pax: data.basePax,
+  pax_by_duration: Boolean(data.paxByDuration),
   extra_pax_price: data.extraPaxPrice || 0,
   duration_minutes: data.durationMinutes,
   buffer_minutes: data.bufferMinutes || null,
@@ -108,8 +109,10 @@ const transformTheme = (data: any): Theme => ({
   duration_options: Array.isArray(data.durationOptions)
     ? data.durationOptions.map((o: any) => ({
         id: o.id,
+        name: o.name ?? null,
         duration_minutes: o.durationMinutes,
         base_price: Number(o.basePrice),
+        base_pax: o.basePax != null ? Number(o.basePax) : Number(data.basePax),
         sort_order: o.sortOrder ?? 0,
         is_default: Boolean(o.isDefault),
       }))

@@ -71,6 +71,7 @@ export const translationsBM: Translations = {
   changePackage: "Tukar pakej",
   changeTheme: "Tukar tema",
   paxIncludedUpTo: "Sehingga {n} pax termasuk",
+  maxPaxReached: "Maksimum {n} pax",
   packageChainBreak: "{n} min rehat antara set",
   packageSetOf: "Set {n} daripada {m}",
   packageSetPaxHint:
@@ -610,6 +611,7 @@ export const translationsEN: Translations = {
   changePackage: "Change Package",
   changeTheme: "Change Theme",
   paxIncludedUpTo: "Up to {n} pax included",
+  maxPaxReached: "Max {n} pax",
   packageChainBreak: "{n} min transition between sets",
   packageSetOf: "Set {n} of {m}",
   packageSetPaxHint:

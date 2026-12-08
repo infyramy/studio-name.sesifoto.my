@@ -64,6 +64,7 @@ export type TranslationKey =
   | "changePackage"
   | "changeTheme"
   | "paxIncludedUpTo"
+  | "maxPaxReached"
   | "packageChainBreak"
   | "packageSetOf"
   | "packageSetPaxHint"

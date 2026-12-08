@@ -85,8 +85,10 @@ export interface BookingPackage {
 
 export interface ThemeDurationOption {
   id: string;
+  name?: string | null;
   duration_minutes: number;
   base_price: number;
+  base_pax?: number;
   sort_order: number;
   is_default: boolean;
 }
@@ -102,6 +104,7 @@ export interface Theme {
   popular?: boolean;
   base_price: number;
   base_pax: number;
+  pax_by_duration?: boolean;
   extra_pax_price: number;
   duration_minutes: number;
   buffer_minutes: number | null; // null uses studio default
