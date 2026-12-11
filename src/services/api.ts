@@ -21,14 +21,13 @@ import { getStudioSlugFromSubdomain } from "@/utils/slug";
 // API base URL - uses environment variable or defaults to localhost
 const API_BASE = import.meta.env.VITE_API_URL || "http://localhost:3000";
 
-// Create ofetch instance with base config
+// Create ofetch instance with base config (disable auto-retry to avoid duplicate POSTs)
 const apiFetch = ofetch.create({
   baseURL: API_BASE,
   headers: {
     "Content-Type": "application/json",
   },
-  retry: 1,
-  retryDelay: 500,
+  retry: 0,
 });
 
 // Helper to get studio slug (sync; custom domain slug cached in sessionStorage)
@@ -201,8 +200,8 @@ export const api = {
         cart_hold_duration: settings.cartHoldDuration,
         deposit_percentage: 50,
         payment_type: settings.paymentType as "deposit" | "full",
-        booking_window_start: null,
-        booking_window_end: null,
+        booking_window_start: settings.bookingWindowStart || null,
+        booking_window_end: settings.bookingWindowEnd || null,
         booking_open: settings.bookingOpen,
         buffer_minutes: 15,
         auto_cutoff_hours: 0,
@@ -342,9 +341,40 @@ export const api = {
         allowThemeReorder:
           pkg.timingMode === "continuous" ? !!pkg.allowThemeReorder : false,
         sortOrder: pkg.sortOrder ?? 0,
+        applySpecialPricing: !!pkg.applySpecialPricing,
         themes,
       };
     });
+  },
+
+  async quotePackagePrice(
+    packageId: string,
+    items: Array<{
+      themeId: string;
+      bookingDate: string;
+      startTime: string;
+      endTime: string;
+    }>,
+  ): Promise<{
+    basePrice: number;
+    specialPricingApplied: number;
+    effectiveBasePrice: number;
+    specialPricingLabel: string | null;
+  }> {
+    const slug = getStudioSlug();
+    const data = await apiFetch(
+      `/public/studio/${slug}/packages/${packageId}/quote`,
+      {
+        method: "POST",
+        body: { items },
+      },
+    );
+    return {
+      basePrice: Number(data?.basePrice ?? 0),
+      specialPricingApplied: Number(data?.specialPricingApplied ?? 0),
+      effectiveBasePrice: Number(data?.effectiveBasePrice ?? 0),
+      specialPricingLabel: data?.specialPricingLabel ?? null,
+    };
   },
 
   async getPackageChainSlots(
@@ -733,6 +763,17 @@ export const api = {
   },
 
   // Get booking by booking number (for success page)
+  async verifyBookingPayment(bookingNumberOrId: string): Promise<{
+    status: "confirmed" | "failed" | "pending";
+    bookingNumber: string;
+    paymentStatus: string;
+  }> {
+    return apiFetch(
+      `/public/bookings/${encodeURIComponent(bookingNumberOrId)}/verify-payment`,
+      { method: "POST" },
+    );
+  },
+
   async getBookingByNumber(bookingNumber: string): Promise<Booking | null> {
     try {
       const data = await apiFetch(`/public/bookings/${bookingNumber}`);

@@ -35,6 +35,8 @@ export function usePackageBookingWizard() {
   const orderedThemeIds = ref<string[]>([]);
   const orderConfirmed = ref(false);
   const selectedChain = ref<PackageChainStart | null>(null);
+  const packageSpecialPricingApplied = ref(0);
+  const packageSpecialPricingLabel = ref<string | null>(null);
 
   const isPackageMode = computed(() => !!activePackage.value);
 
@@ -99,6 +101,8 @@ export function usePackageBookingWizard() {
       pkg.timingMode === "continuous" && pkg.allowThemeReorder
     );
     selectedChain.value = null;
+    packageSpecialPricingApplied.value = 0;
+    packageSpecialPricingLabel.value = null;
   }
 
   function clearPackage() {
@@ -109,6 +113,8 @@ export function usePackageBookingWizard() {
     orderedThemeIds.value = [];
     orderConfirmed.value = false;
     selectedChain.value = null;
+    packageSpecialPricingApplied.value = 0;
+    packageSpecialPricingLabel.value = null;
   }
 
   function hydratePackage(input: {
@@ -134,6 +140,8 @@ export function usePackageBookingWizard() {
             .map((t) => t.themeId);
     orderConfirmed.value = input.orderConfirmed;
     selectedChain.value = input.selectedChain;
+    packageSpecialPricingApplied.value = 0;
+    packageSpecialPricingLabel.value = null;
   }
 
   function moveOrderedTheme(index: number, delta: number) {
@@ -158,6 +166,11 @@ export function usePackageBookingWizard() {
 
   function setSelectedChain(chain: PackageChainStart | null) {
     selectedChain.value = chain;
+  }
+
+  function setPackageSpecialPricing(amount: number, label: string | null) {
+    packageSpecialPricingApplied.value = amount;
+    packageSpecialPricingLabel.value = label;
   }
 
   function resolveTheme(
@@ -197,10 +210,11 @@ export function usePackageBookingWizard() {
     if (!activePackage.value) {
       return sessions.reduce((sum, s) => sum + s.extrasTotal, 0);
     }
-    return (
-      activePackage.value.basePrice +
-      sessions.reduce((sum, s) => sum + s.extrasTotal, 0)
+    const effectiveBase = Math.max(
+      0,
+      activePackage.value.basePrice + packageSpecialPricingApplied.value,
     );
+    return effectiveBase + sessions.reduce((sum, s) => sum + s.extrasTotal, 0);
   }
 
   return {
@@ -211,6 +225,8 @@ export function usePackageBookingWizard() {
     orderedThemeIds,
     orderConfirmed,
     selectedChain,
+    packageSpecialPricingApplied,
+    packageSpecialPricingLabel,
     isPackageMode,
     isContinuousPackage,
     canReorderThemes,
@@ -225,6 +241,7 @@ export function usePackageBookingWizard() {
     setOrderedThemeIds,
     confirmThemeOrder,
     setSelectedChain,
+    setPackageSpecialPricing,
     resolveTheme,
     stashCurrentSession,
     advanceSequence,

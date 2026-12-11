@@ -303,6 +303,13 @@ export type TranslationKey =
 
   // Success Page
   | "bookingSuccessful"
+  | "confirmingPayment"
+  | "confirmingPaymentMessage"
+  | "paymentNotConfirmedYet"
+  | "paymentNotConfirmedYetDesc"
+  | "paymentFailedStatus"
+  | "paymentFailedStatusDesc"
+  | "checkPaymentAgain"
   | "bookingConfirmed"
   | "thankYou"
   | "thankYouMessage"

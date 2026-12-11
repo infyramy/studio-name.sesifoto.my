@@ -7,12 +7,26 @@ const BOOKING_STATE_KEY = "booking_state";
  */
 export function useBookingStatePersistence(debounceMs = 400) {
   let saveTimer: ReturnType<typeof setTimeout> | null = null;
+  let pendingState: BookingPersistedState | null | undefined = undefined;
+
+  function writeState(state: BookingPersistedState | null) {
+    try {
+      if (!state) {
+        localStorage.removeItem(BOOKING_STATE_KEY);
+        return;
+      }
+      localStorage.setItem(BOOKING_STATE_KEY, JSON.stringify(state));
+    } catch (error) {
+      console.error("Failed to save booking state:", error);
+    }
+  }
 
   function clearBookingState() {
     if (saveTimer) {
       clearTimeout(saveTimer);
       saveTimer = null;
     }
+    pendingState = undefined;
     try {
       localStorage.removeItem(BOOKING_STATE_KEY);
     } catch (error) {
@@ -33,26 +47,27 @@ export function useBookingStatePersistence(debounceMs = 400) {
 
   function scheduleSave(state: BookingPersistedState | null) {
     if (saveTimer) clearTimeout(saveTimer);
+    pendingState = state;
 
     saveTimer = setTimeout(() => {
       saveTimer = null;
-      try {
-        if (!state) {
-          localStorage.removeItem(BOOKING_STATE_KEY);
-          return;
-        }
-        localStorage.setItem(BOOKING_STATE_KEY, JSON.stringify(state));
-      } catch (error) {
-        console.error("Failed to save booking state:", error);
+      const toWrite = pendingState;
+      pendingState = undefined;
+      if (toWrite !== undefined) {
+        writeState(toWrite);
       }
     }, debounceMs);
   }
 
   function flushSave() {
-    // No-op flush: pending timer will fire; force immediate write by zero delay
     if (saveTimer) {
       clearTimeout(saveTimer);
       saveTimer = null;
+    }
+    if (pendingState !== undefined) {
+      const toWrite = pendingState;
+      pendingState = undefined;
+      writeState(toWrite);
     }
   }
 
@@ -61,6 +76,7 @@ export function useBookingStatePersistence(debounceMs = 400) {
       clearTimeout(saveTimer);
       saveTimer = null;
     }
+    pendingState = undefined;
   }
 
   return {

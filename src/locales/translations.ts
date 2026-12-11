@@ -317,6 +317,16 @@ export const translationsBM: Translations = {
 
   // Success Page
   bookingSuccessful: "Tempahan Berjaya!",
+  confirmingPayment: "Mengesahkan Pembayaran...",
+  confirmingPaymentMessage:
+    "Sila tunggu sebentar sementara kami mengesahkan pembayaran anda.",
+  paymentNotConfirmedYet: "Pengesahan Pembayaran Masih Diproses",
+  paymentNotConfirmedYetDesc:
+    "Jika pembayaran telah ditolak dari akaun anda, sila klik Semak Semula atau hubungi studio.",
+  paymentFailedStatus: "Pembayaran Tidak Berjaya",
+  paymentFailedStatusDesc:
+    "Pembayaran anda tidak berjaya atau telah dibatalkan. Slot ini telah dilepaskan.",
+  checkPaymentAgain: "Semak Semula",
   bookingConfirmed: "Tempahan Disahkan",
   thankYou: "Terima Kasih!",
   thankYouMessage: "Tempahan anda telah disahkan. Kami tunggu kedatangan anda!",
@@ -856,6 +866,16 @@ export const translationsEN: Translations = {
 
   // Success Page
   bookingSuccessful: "Booking Successful!",
+  confirmingPayment: "Confirming Payment...",
+  confirmingPaymentMessage:
+    "Please wait a moment while we verify your payment with the gateway.",
+  paymentNotConfirmedYet: "Payment Confirmation Pending",
+  paymentNotConfirmedYetDesc:
+    "If you completed payment, please click Check Again in a moment or contact the studio.",
+  paymentFailedStatus: "Payment Unsuccessful",
+  paymentFailedStatusDesc:
+    "Your payment did not complete or was cancelled. This slot has been released.",
+  checkPaymentAgain: "Check Again",
   bookingConfirmed: "Booking Confirmed",
   thankYou: "Thank You!",
   thankYouMessage:

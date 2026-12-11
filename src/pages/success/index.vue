@@ -41,6 +41,8 @@ const expandedIndex = ref<number | null>(0);
 const copiedBookingNumber = ref<string | null>(null);
 const copiedAllIds = ref(false);
 const confettiFired = ref(false);
+const paymentPollTimedOut = ref(false);
+const isVerifyingPayment = ref(false);
 const PAYMENT_POLL_INTERVAL_MS = 1500;
 const PAYMENT_POLL_TIMEOUT_MS = 30000;
 let paymentPollTimer: number | undefined;
@@ -221,11 +223,32 @@ const isCelebratoryPayment = (b: Booking | null) => {
 const hasConfirmedPayment = (b: Booking | null) => isCelebratoryPayment(b);
 
 const fetchBookings = async () => {
-  const latestBookings = await api.getBookingsBatch(bookingIds);
+  const lookupIds =
+    bookings.value.length > 0 ? bookings.value.map((b) => b.id) : bookingIds;
+  const latestBookings = await api.getBookingsBatch(lookupIds);
   if (latestBookings.length > 0) {
     bookings.value = latestBookings;
   }
   return latestBookings;
+};
+
+const verifyAndRefreshBookings = async () => {
+  const targetId = bookings.value[0]?.id || bookingIds[0];
+  if (!targetId) return bookings.value;
+  try {
+    isVerifyingPayment.value = true;
+    await api.verifyBookingPayment(targetId);
+  } catch {
+    // Fallback to regular poll on transient verify error
+  } finally {
+    isVerifyingPayment.value = false;
+  }
+  return fetchBookings();
+};
+
+const isFailedOrCancelled = (b: Booking | null) => {
+  if (!b) return false;
+  return b.payment_status === "failed" || b.booking_status === "cancelled";
 };
 
 const stopPaymentPolling = () => {
@@ -237,15 +260,22 @@ const stopPaymentPolling = () => {
 
 const startPaymentPolling = () => {
   stopPaymentPolling();
+  paymentPollTimedOut.value = false;
+  let tick = 0;
   paymentPollDeadline = Date.now() + PAYMENT_POLL_TIMEOUT_MS;
   paymentPollTimer = window.setInterval(async () => {
     if (Date.now() >= paymentPollDeadline) {
       stopPaymentPolling();
+      paymentPollTimedOut.value = true;
       return;
     }
 
     try {
-      const latestBookings = await fetchBookings();
+      tick++;
+      const latestBookings =
+        tick % 2 === 1
+          ? await verifyAndRefreshBookings()
+          : await fetchBookings();
       if (!hasAnyPendingPayment(latestBookings)) {
         stopPaymentPolling();
       }
@@ -261,7 +291,10 @@ onMounted(async () => {
     if (initialBookings.length === 0) {
       error.value = t("bookingNotFound");
     } else if (hasAnyPendingPayment(initialBookings)) {
-      startPaymentPolling();
+      const checkedBookings = await verifyAndRefreshBookings();
+      if (hasAnyPendingPayment(checkedBookings)) {
+        startPaymentPolling();
+      }
     }
   } catch (err) {
     error.value = err instanceof Error ? err.message : t("bookingNotFound");
@@ -348,7 +381,8 @@ const getFormattedDate = (b: Booking) => {
   const dateStr = b.booking_date;
   if (!dateStr) return "";
   try {
-    return format(new Date(dateStr), "d MMM yyyy");
+    const clean = dateStr.slice(0, 10);
+    return format(new Date(`${clean}T00:00:00`), "d MMM yyyy");
   } catch {
     return dateStr;
   }
@@ -558,19 +592,81 @@ const getWhatsAppUrl = computed(() => {
             {{ studioStore.studio?.name }}
           </p>
 
-          <div class="success-check bk-success-mark mx-auto mt-3">
+          <div
+            v-if="hasConfirmedPayment(booking)"
+            class="success-check bk-success-mark mx-auto mt-3"
+          >
             <div class="bk-success-mark-inner">
               <CheckCircle2 class="h-6 w-6" />
             </div>
           </div>
+          <div
+            v-else-if="isFailedOrCancelled(booking)"
+            class="mx-auto mt-3 flex h-12 w-12 items-center justify-center rounded-full bg-red-50 text-red-600"
+          >
+            <Clock class="h-6 w-6" />
+          </div>
+          <div
+            v-else
+            class="mx-auto mt-3 flex h-12 w-12 items-center justify-center rounded-full bg-amber-50 text-amber-600"
+          >
+            <Loader2
+              v-if="!paymentPollTimedOut || isVerifyingPayment"
+              class="h-6 w-6 animate-spin"
+            />
+            <Clock v-else class="h-6 w-6" />
+          </div>
 
           <div class="mt-3 space-y-2">
-            <h1 class="text-xl font-semibold text-gray-900 sm:text-2xl">
-              {{ t("bookingSuccessful") }}
-            </h1>
-            <p class="mx-auto max-w-sm text-sm text-gray-500">
-              {{ t("thankYouMessage") }}
-            </p>
+            <template v-if="hasConfirmedPayment(booking)">
+              <h1 class="text-xl font-semibold text-gray-900 sm:text-2xl">
+                {{ t("bookingSuccessful") }}
+              </h1>
+              <p class="mx-auto max-w-sm text-sm text-gray-500">
+                {{ t("thankYouMessage") }}
+              </p>
+            </template>
+            <template v-else-if="isFailedOrCancelled(booking)">
+              <h1 class="text-xl font-semibold text-gray-900 sm:text-2xl">
+                {{ t("paymentFailedStatus") }}
+              </h1>
+              <p class="mx-auto max-w-sm text-sm text-gray-500">
+                {{ t("paymentFailedStatusDesc") }}
+              </p>
+            </template>
+            <template v-else>
+              <h1 class="text-xl font-semibold text-gray-900 sm:text-2xl">
+                {{
+                  paymentPollTimedOut
+                    ? t("paymentNotConfirmedYet")
+                    : t("confirmingPayment")
+                }}
+              </h1>
+              <p class="mx-auto max-w-sm text-sm text-gray-500">
+                {{
+                  paymentPollTimedOut
+                    ? t("paymentNotConfirmedYetDesc")
+                    : t("confirmingPaymentMessage")
+                }}
+              </p>
+              <button
+                v-if="paymentPollTimedOut"
+                type="button"
+                class="mt-2 inline-flex items-center gap-1.5 rounded-xl border border-[#E5E0D5] bg-[#FAF8F4] px-4 py-2 text-xs font-medium text-neutral-900 hover:bg-[#F3EFE6]"
+                :disabled="isVerifyingPayment"
+                @click="
+                  verifyAndRefreshBookings().then((b) => {
+                    if (!hasAnyPendingPayment(b)) paymentPollTimedOut = false;
+                  })
+                "
+              >
+                <Loader2
+                  v-if="isVerifyingPayment"
+                  class="h-3.5 w-3.5 animate-spin"
+                />
+                {{ t("checkPaymentAgain") }}
+              </button>
+            </template>
 
             <div
               v-if="packagePillParts"

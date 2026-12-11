@@ -195,7 +195,8 @@ const searchBooking = async () => {
 const formattedDate = computed(() => {
   if (!foundBooking.value?.booking_date) return "";
   try {
-    return format(new Date(foundBooking.value.booking_date), "d MMMM yyyy");
+    const clean = foundBooking.value.booking_date.slice(0, 10);
+    return format(new Date(`${clean}T00:00:00`), "d MMMM yyyy");
   } catch {
     return foundBooking.value.booking_date;
   }

@@ -72,6 +72,7 @@ export interface BookingPackage {
   descriptionShort: string | null;
   images: string[];
   basePrice: number;
+  applySpecialPricing?: boolean;
   depositAmount: number | null;
   basePax: number;
   strictMaxPeople: boolean;

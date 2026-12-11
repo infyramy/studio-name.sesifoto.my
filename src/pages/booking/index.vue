@@ -31,7 +31,6 @@ import {
   Mail,
   Phone,
   Layers,
-  Sparkles,
 } from "lucide-vue-next";
 import type {
   Theme,
@@ -139,6 +138,8 @@ const {
   orderedThemeIds,
   orderConfirmed,
   selectedChain,
+  packageSpecialPricingApplied,
+  packageSpecialPricingLabel,
   isPackageMode,
   isContinuousPackage,
   canReorderThemes,
@@ -152,6 +153,7 @@ const {
   setOrderedThemeIds,
   confirmThemeOrder,
   setSelectedChain,
+  setPackageSpecialPricing,
   resolveTheme,
   stashCurrentSession,
   advanceSequence,
@@ -777,10 +779,8 @@ async function restoreCartItems(savedCartItems: any[]) {
   }
 }
 
-// Auto scroll to top on step change
+// Reset terms when navigating away from the terms step (scroll happens in @before-enter)
 watch(currentStep, (newStep) => {
-  window.scrollTo({ top: 0, behavior: "smooth" });
-  // Reset terms acceptance when leaving terms step
   if (isCartModeEnabled.value) {
     // In cart mode, terms are in step 6
     // Don't reset if moving to summary (step 7)
@@ -1216,6 +1216,10 @@ const openAddonImage = (addon: any) => {
 
 // Transition Direction
 const transitionName = ref("slide-left");
+
+function onStepBeforeEnter() {
+  window.scrollTo({ top: 0, behavior: "instant" as ScrollBehavior });
+}
 
 watch(currentStep, (newStep, oldStep) => {
   if (newStep > oldStep) {
@@ -1930,7 +1934,6 @@ async function enterPackageDetailsStep() {
     existing?.pax || activePackage.value?.basePax || theme.base_pax || 1;
   selectedAddons.value = existing?.addons ? { ...existing.addons } : {};
   currentStep.value = 3;
-  window.scrollTo({ top: 0, behavior: "smooth" });
 }
 
 function canEditPackageSet(sequence: number): boolean {
@@ -1974,7 +1977,6 @@ async function loadPackageThemeOntoForm(sequence: number) {
       startHoldCountdown();
     }
     currentStep.value = 3;
-    window.scrollTo({ top: 0, behavior: "smooth" });
     return true;
   }
 
@@ -2060,7 +2062,6 @@ async function beginNextPackageTheme() {
       confirmedSlot.value = slot;
     }
     currentStep.value = 3;
-    window.scrollTo({ top: 0, behavior: "smooth" });
     return true;
   }
 
@@ -2120,10 +2121,14 @@ function returnFromPackageSessionEdit() {
 function pushPackageSessionsToCart(sessions: PackageSessionDraft[]) {
   if (!activePackage.value || !bookingGroupId.value) return;
 
+  const effectiveBase = Math.max(
+    0,
+    activePackage.value.basePrice + packageSpecialPricingApplied.value,
+  );
+
   for (const session of sessions) {
     const extras = session.extrasTotal;
-    const base =
-      session.sequence === 1 ? activePackage.value.basePrice : 0;
+    const base = session.sequence === 1 ? effectiveBase : 0;
     cart.value.push({
       id: `${bookingGroupId.value}-${session.sequence}-${Date.now()}`,
       theme: session.theme,
@@ -2133,6 +2138,13 @@ function pushPackageSessionsToCart(sessions: PackageSessionDraft[]) {
       addons: session.addons,
       total: base + extras,
       hold: session.hold,
+      specialPricing:
+        session.sequence === 1 && packageSpecialPricingApplied.value !== 0
+          ? {
+              message: packageSpecialPricingLabel.value || t("specialDate"),
+              amount: packageSpecialPricingApplied.value,
+            }
+          : undefined,
       packageId: activePackage.value.id,
       bookingGroupId: bookingGroupId.value,
       packageSequence: session.sequence,
@@ -2288,7 +2300,16 @@ async function handleHoldCreationFailure(error: unknown) {
   }
 }
 
-const selectDate = async (dateStr: string) => {
+let autoScrollTimeTimer: ReturnType<typeof setTimeout> | null = null;
+
+const selectDate = async (
+  dateStr: string,
+  options?: { scrollToTime?: boolean },
+) => {
+  if (autoScrollTimeTimer) {
+    clearTimeout(autoScrollTimeTimer);
+    autoScrollTimeTimer = null;
+  }
   selectedDate.value = dateStr;
   selectedSlot.value = null; // Reset slot
   selectedSlots.value = []; // Reset multi-slot selection
@@ -2340,13 +2361,32 @@ const selectDate = async (dateStr: string) => {
     }
   }
 
-  // Auto scroll to time selection section after a short delay
-  setTimeout(() => {
-    const timeSection = document.querySelector("[data-time-section]");
-    if (timeSection) {
-      timeSection.scrollIntoView({ behavior: "smooth", block: "start" });
-    }
-  }, 300);
+  // Scroll time selection cleanly below the sticky header (without overshooting behind it)
+  if (options?.scrollToTime) {
+    autoScrollTimeTimer = setTimeout(() => {
+      autoScrollTimeTimer = null;
+      if (currentStep.value !== 2) return;
+      const timeSection = document.querySelector("[data-time-section]");
+      if (!timeSection) return;
+
+      const headerHeight =
+        document
+          .querySelector("header.sticky")
+          ?.getBoundingClientRect().height ?? 0;
+      const rect = timeSection.getBoundingClientRect();
+      const targetTop = Math.max(
+        0,
+        window.scrollY + rect.top - (headerHeight + 16),
+      );
+
+      if (Math.abs(targetTop - window.scrollY) > 8) {
+        window.scrollTo({
+          top: targetTop,
+          behavior: "smooth",
+        });
+      }
+    }, 150);
+  }
 };
 
 // Helper to format time from "09:00" or "9:00 AM" to "9:00 AM"
@@ -2926,9 +2966,17 @@ const handleApplyCoupon = async () => {
         subtotal: item.total,
       }));
     } else {
-      // Single mode: use full total (one slot or multiple slots) for validation
+      // Single mode: use full total (package, multi-slot, or single slot)
       subtotal = effectiveSingleModeTotal.value;
-      if (selectedDate.value) bookingDates = [selectedDate.value];
+      if (isPackageMode.value && completedSessions.value.length > 0) {
+        bookingDates = completedSessions.value.map((s) => s.date);
+        items = completedSessions.value.map((s) => ({
+          bookingDate: s.date,
+          subtotal: s.sequence === 1 ? subtotal : 0,
+        }));
+      } else if (selectedDate.value) {
+        bookingDates = [selectedDate.value];
+      }
     }
 
     const coupon = await api.validateCoupon(
@@ -3209,7 +3257,10 @@ const contextBanner = computed(() => {
 /** Sticky banner running total (theme/package + special date when known) */
 const contextBannerPrice = computed(() => {
   if (isPackageMode.value && activePackage.value) {
-    return activePackage.value.basePrice;
+    return Math.max(
+      0,
+      activePackage.value.basePrice + packageSpecialPricingApplied.value,
+    );
   }
   if (!selectedTheme.value) return null;
 
@@ -3237,9 +3288,12 @@ const dateStripMonthLabel = computed(() => {
   return d.toLocaleString("default", { month: "long", year: "numeric" });
 });
 
-const hasSpecialDatesInStrip = computed(() =>
-  dates.value.some((d) => d.isSpecial && !d.isBlackout),
-);
+const hasSpecialDatesInStrip = computed(() => {
+  if (isPackageMode.value && !activePackage.value?.applySpecialPricing) {
+    return false;
+  }
+  return dates.value.some((d) => d.isSpecial && !d.isBlackout);
+});
 
 const contextSchedule = computed(() => {
   if (!selectedDate.value) return null;
@@ -3315,6 +3369,84 @@ const parseTime = (timeStr: string): string => {
   }
   return time;
 };
+
+const packageQuoteItems = computed(() => {
+  if (!isPackageMode.value || !activePackage.value?.applySpecialPricing) {
+    return [];
+  }
+
+  const toQuoteHm = (raw: string | undefined, fallback: string) => {
+    const value = (raw || fallback).trim();
+    if (!value) return fallback;
+    const normalized =
+      value.includes("AM") || value.includes("PM") ? parseTime(value) : value;
+    return normalizeHm(normalized) || fallback;
+  };
+
+  if (
+    isContinuousPackage.value &&
+    selectedChain.value?.chain?.length &&
+    selectedDate.value
+  ) {
+    return selectedChain.value.chain.map((seg) => ({
+      themeId: seg.themeId,
+      bookingDate: selectedDate.value!,
+      startTime: toQuoteHm(seg.startTime, "09:00"),
+      endTime: toQuoteHm(seg.endTime, "09:30"),
+    }));
+  }
+
+  const draft = buildCurrentPackageDraft();
+  const sessions = allSessionsIncludingCurrent(draft);
+  return sessions
+    .filter((s) => !!s.date && !!(s.slot?.start || s.slot?.originalSlot?.start))
+    .map((s) => ({
+      themeId: s.theme.id,
+      bookingDate: s.date,
+      startTime: toQuoteHm(s.slot?.start || s.slot?.originalSlot?.start, "09:00"),
+      endTime: toQuoteHm(s.slot?.end || s.slot?.originalSlot?.end, "09:30"),
+    }));
+});
+
+let packageQuoteNonce = 0;
+watch(
+  () =>
+    JSON.stringify({
+      packageId: activePackage.value?.applySpecialPricing
+        ? activePackage.value.id
+        : null,
+      items: packageQuoteItems.value,
+    }),
+  async (serialized) => {
+    const parsed = JSON.parse(serialized) as {
+      packageId: string | null;
+      items: Array<{
+        themeId: string;
+        bookingDate: string;
+        startTime: string;
+        endTime: string;
+      }>;
+    };
+    if (!parsed.packageId || parsed.items.length === 0) {
+      setPackageSpecialPricing(0, null);
+      return;
+    }
+
+    const nonce = ++packageQuoteNonce;
+    try {
+      const quote = await api.quotePackagePrice(parsed.packageId, parsed.items);
+      if (nonce !== packageQuoteNonce) return;
+      setPackageSpecialPricing(
+        quote.specialPricingApplied,
+        quote.specialPricingLabel,
+      );
+    } catch (error) {
+      if (nonce !== packageQuoteNonce) return;
+      console.warn("Failed to quote package special pricing:", error);
+    }
+  },
+  { immediate: true },
+);
 
 const nextStep = async () => {
   const maxStep = isCartModeEnabled.value ? 7 : 6; // Cart mode: 7 steps, Single mode: 6 steps
@@ -3533,7 +3665,7 @@ const nextStep = async () => {
     return;
   }
 
-  // Cart mode + separated package: schedule each set, then one pax/addons step
+  // Cart mode + separated package: reserve slot holds then advance each set cleanly
   if (
     currentStep.value === 2 &&
     isCartModeEnabled.value &&
@@ -3541,6 +3673,21 @@ const nextStep = async () => {
     !isContinuousPackage.value
   ) {
     if (!selectedSlot.value || !selectedDate.value) return;
+    try {
+      isCreatingHold.value = true;
+      await createCartHold({
+        studioId: studioStore.studio!.id,
+        themeId: selectedTheme.value!.id,
+        date: selectedDate.value!,
+        startTime: parseTime(selectedSlot.value.start),
+        endTime: parseTime(selectedSlot.value.end),
+      });
+    } catch (error: unknown) {
+      await handleHoldCreationFailure(error);
+      return;
+    } finally {
+      isCreatingHold.value = false;
+    }
     stashPackageScheduleDraft();
     if (!isLastPackageTheme.value) {
       advanceSequence();
@@ -3776,7 +3923,7 @@ const nextStep = async () => {
           type: "error",
           confirmText: t("ok") || "OK",
         });
-
+      } finally {
         isProcessingPayment.value = false;
       }
     } else {
@@ -3841,7 +3988,13 @@ const nextStep = async () => {
                   quantity: quantity as number,
                 }));
               const rowBase =
-                session.sequence === 1 ? activePackage.value!.basePrice : 0;
+                session.sequence === 1
+                  ? Math.max(
+                      0,
+                      activePackage.value!.basePrice +
+                        packageSpecialPricingApplied.value,
+                    )
+                  : 0;
               const startTime =
                 (isContinuousPackage.value &&
                   chainSegTime(session.sequence, "startTime")) ||
@@ -3923,12 +4076,14 @@ const nextStep = async () => {
       isProcessingPayment.value = true;
 
       try {
-        // Calculate proportional discount for each booking (if multiple slots)
+        // Calculate proportional discount for each booking (distribute remainder sen evenly)
         const calculateProportionalDiscount = (index: number): number => {
           if (!validatedCoupon.value || slotsToBook.length === 0) return 0;
           const totalDiscount = discountAmount.value;
-          // In single mode, each slot has the same subtotal
-          return Math.floor(totalDiscount / slotsToBook.length);
+          const count = slotsToBook.length;
+          const base = Math.floor(totalDiscount / count);
+          const remainder = totalDiscount - base * count;
+          return index < remainder ? base + 1 : base;
         };
 
         // Full addons array (used when apply to all or for first slot)
@@ -4034,7 +4189,7 @@ const nextStep = async () => {
           type: "error",
           confirmText: t("ok") || "OK",
         });
-
+      } finally {
         isProcessingPayment.value = false;
       }
     }
@@ -4351,10 +4506,10 @@ const discountAmount = computed(() => {
     return validatedCoupon.value.discount_amount;
   }
 
-  // Full apply: compute discount on target total
+  // Full apply: compute discount on target total (rounded to integer sen to match backend)
   let discount = 0;
   if (validatedCoupon.value.type === "percentage") {
-    discount = targetTotal * (validatedCoupon.value.value / 100);
+    discount = Math.round(targetTotal * (validatedCoupon.value.value / 100));
   } else {
     discount = validatedCoupon.value.value;
   }
@@ -4718,16 +4873,14 @@ const singleItemDepositAmount = computed(() => {
     return selectedTheme.value.deposit_amount * slotCount;
   }
 
-  // Fallback: percentage of effective total (so addons first-only is correct)
+  // Fallback when theme deposit_amount is null: match backend (100% of item subtotal)
   if (!effectiveSingleModeTotal.value) return 0;
-  const percentage = studioStore.studio?.settings.deposit_percentage || 50;
-  return effectiveSingleModeTotal.value * (percentage / 100);
+  return effectiveSingleModeTotal.value;
 });
 
 // Per-item deposit (raw) for cart - so we can show breakdown
 const cartDepositPerItem = computed(() => {
   if (!isCartModeEnabled.value || cart.value.length === 0) return [];
-  const pct = (studioStore.studio?.settings.deposit_percentage ?? 50) / 100;
   return cart.value.map((item) => {
     if (
       item.theme.deposit_amount != null &&
@@ -4735,7 +4888,7 @@ const cartDepositPerItem = computed(() => {
     ) {
       return item.theme.deposit_amount;
     }
-    return Math.round(item.total * pct);
+    return item.total;
   });
 });
 
@@ -4747,7 +4900,10 @@ function packageDepositPayNow(_sessions: {
   if (!activePackage.value) return 0;
   return activePackage.value.depositAmount != null
     ? activePackage.value.depositAmount
-    : activePackage.value.basePrice;
+    : Math.max(
+        0,
+        activePackage.value.basePrice + packageSpecialPricingApplied.value,
+      );
 }
 
 function isPurePackageCartItems(
@@ -4775,12 +4931,11 @@ const cartDepositTotal = computed(() => {
     const pkg =
       studioStore.packages.find((p) => p.id === pkgId) || activePackage.value;
     if (pkg) {
-      const pkgDeposit =
-        pkg.depositAmount != null ? pkg.depositAmount : pkg.basePrice;
-      const trailingExtras = cart.value
-        .filter((item) => item.packageSequence !== 1)
-        .reduce((sum, item) => sum + item.total, 0);
-      return pkgDeposit + trailingExtras;
+      if (pkg.depositAmount != null) return pkg.depositAmount;
+      const seq1Special =
+        cart.value.find((i) => i.packageSequence === 1)?.specialPricing
+          ?.amount ?? 0;
+      return Math.max(0, pkg.basePrice + seq1Special);
     }
   }
   return cartDepositPerItem.value.reduce((sum, d) => sum + d, 0);
@@ -4882,7 +5037,9 @@ const getCartItemDiscount = (index: number): number => {
   const proportion = itemTotal / cartTotalAmount;
   let discount = 0;
   if (validatedCoupon.value.type === "percentage") {
-    discount = cartTotalAmount * (validatedCoupon.value.value / 100);
+    discount = Math.round(
+      cartTotalAmount * (validatedCoupon.value.value / 100),
+    );
   } else {
     discount = validatedCoupon.value.value;
   }
@@ -5008,6 +5165,9 @@ const selectedDateInfo = computed(() => {
 });
 
 const isSpecialDateSelected = computed(() => {
+  if (isPackageMode.value && !activePackage.value?.applySpecialPricing) {
+    return false;
+  }
   return selectedDateInfo.value?.isSpecial || false;
 });
 
@@ -5210,46 +5370,109 @@ const specialPricingAmount = computed(() => {
   return slotPrice - basePrice; // Returns the surcharge/discount amount in sen
 });
 
-/** Clear special-date callout lines for the amber card */
+/** Clear special-date callout lines for the special rate banner */
 const specialDateCalloutLines = computed(() => {
   if (!isSpecialDateSelected.value || !selectedTheme.value) return [];
 
   const basePrice = selectedTheme.value.base_price;
-  const lines: Array<{ title: string; detail?: string }> = [];
+  const lines: Array<{
+    label: string;
+    priceText?: string;
+    diffText?: string;
+    detail?: string;
+    isDiscount?: boolean;
+  }> = [];
+
+  if (isPackageMode.value && activePackage.value?.applySpecialPricing) {
+    if (packageSpecialPricingApplied.value !== 0) {
+      const effectivePackageTotal = Math.max(
+        0,
+        activePackage.value.basePrice + packageSpecialPricingApplied.value,
+      );
+      const isDiscount = packageSpecialPricingApplied.value < 0;
+      const amt = `${isDiscount ? "-" : "+"}RM${formatPriceWhole(
+        Math.abs(packageSpecialPricingApplied.value),
+      )}`;
+      lines.push({
+        label: packageSpecialPricingLabel.value || t("specialDatePricing"),
+        priceText: `RM${formatPriceWhole(effectivePackageTotal)}`,
+        diffText: amt,
+        detail: isDiscount
+          ? t("specialPriceDiscount")
+          : t("specialPriceSurcharge"),
+        isDiscount,
+      });
+      return lines;
+    }
+
+    if (datePricingInfo.value?.length) {
+      for (const info of datePricingInfo.value) {
+        const hasDiff = info.minDiff !== 0 || info.maxDiff !== 0;
+        const isDiscount = info.minDiff < 0 && info.maxDiff <= 0;
+        let diffText: string | undefined;
+        let detail: string | undefined;
+        if (hasDiff) {
+          const same = info.minDiff === info.maxDiff;
+          diffText = same
+            ? `${info.minDiff > 0 ? "+" : "-"}RM${formatPriceWhole(Math.abs(info.minDiff))}`
+            : `${info.minDiff > 0 ? "+" : "-"}RM${formatPriceWhole(Math.abs(info.minDiff))} - ${info.maxDiff > 0 ? "+" : "-"}RM${formatPriceWhole(Math.abs(info.maxDiff))}`;
+          detail =
+            info.minDiff > 0
+              ? t("specialPriceSurcharge")
+              : t("specialPriceDiscount");
+        }
+        lines.push({
+          label: info.label || t("specialDatePricing"),
+          diffText,
+          detail,
+          isDiscount,
+        });
+      }
+      return lines;
+    }
+  }
 
   if (datePricingInfo.value?.length) {
     for (const info of datePricingInfo.value) {
-      const priceLabel =
+      const priceText =
         info.minPrice === info.maxPrice
           ? `RM${formatPriceWhole(info.minPrice)}`
           : `RM${formatPriceWhole(info.minPrice)} - RM${formatPriceWhole(info.maxPrice)}`;
 
+      const hasDiff = info.minDiff !== 0 || info.maxDiff !== 0;
+      const isDiscount = info.minDiff < 0 && info.maxDiff <= 0;
+      let diffText: string | undefined;
       let detail: string | undefined;
-      if (info.minDiff !== 0 || info.maxDiff !== 0) {
+      if (hasDiff) {
         const same = info.minDiff === info.maxDiff;
-        const amt = same
+        diffText = same
           ? `${info.minDiff > 0 ? "+" : "-"}RM${formatPriceWhole(Math.abs(info.minDiff))}`
-          : `${info.minDiff > 0 ? "+" : "-"}RM${formatPriceWhole(Math.abs(info.minDiff))} to ${info.maxDiff > 0 ? "+" : "-"}RM${formatPriceWhole(Math.abs(info.maxDiff))}`;
-        detail = `${amt} ${
+          : `${info.minDiff > 0 ? "+" : "-"}RM${formatPriceWhole(Math.abs(info.minDiff))} - ${info.maxDiff > 0 ? "+" : "-"}RM${formatPriceWhole(Math.abs(info.maxDiff))}`;
+        detail =
           info.minDiff > 0
             ? t("specialPriceSurcharge")
-            : t("specialPriceDiscount")
-        }`;
+            : t("specialPriceDiscount");
       }
 
       lines.push({
-        title: `${info.label || t("specialDatePricing")}: ${priceLabel}`,
+        label: info.label || t("specialDatePricing"),
+        priceText,
+        diffText,
         detail,
+        isDiscount,
       });
     }
     return lines;
   }
 
   if (specialPricingMessage.value && specialPricingAmount.value !== 0) {
+    const isDiscount = specialPricingAmount.value < 0;
     lines.push({
-      title: `${specialPricingMessage.value}: ${
-        specialPricingAmount.value > 0 ? "+" : "-"
-      }RM${formatPriceWhole(Math.abs(specialPricingAmount.value))}`,
+      label: specialPricingMessage.value,
+      diffText: `${isDiscount ? "-" : "+"}RM${formatPriceWhole(
+        Math.abs(specialPricingAmount.value),
+      )}`,
+      isDiscount,
     });
     return lines;
   }
@@ -5260,16 +5483,20 @@ const specialDateCalloutLines = computed(() => {
     for (const rule of rules) {
       if (rule.rule_type === "fixed_price") {
         lines.push({
-          title: `${rule.name || t("specialDatePricing")}: RM${formatPriceWhole(rule.value)}`,
+          label: rule.name || t("specialDatePricing"),
+          priceText: `RM${formatPriceWhole(rule.value)}`,
         });
       } else {
         const approx = Math.round(basePrice * (1 + rule.value / 100));
         const diff = approx - basePrice;
+        const isDiscount = diff < 0;
         lines.push({
-          title: `${rule.name || t("specialDatePricing")}: RM${formatPriceWhole(approx)}`,
-          detail: `${diff > 0 ? "+" : "-"}RM${formatPriceWhole(Math.abs(diff))} ${
-            diff > 0 ? t("specialPriceSurcharge") : t("specialPriceDiscount")
-          }`,
+          label: rule.name || t("specialDatePricing"),
+          priceText: `RM${formatPriceWhole(approx)}`,
+          diffText: `${diff > 0 ? "+" : "-"}RM${formatPriceWhole(Math.abs(diff))}`,
+          detail:
+            diff > 0 ? t("specialPriceSurcharge") : t("specialPriceDiscount"),
+          isDiscount,
         });
       }
     }
@@ -5277,7 +5504,8 @@ const specialDateCalloutLines = computed(() => {
   }
 
   lines.push({
-    title: `${t("specialDatePricing")}: RM${formatPriceWhole(basePrice)}`,
+    label: t("specialDatePricing"),
+    priceText: `RM${formatPriceWhole(basePrice)}`,
   });
   return lines;
 });
@@ -5401,6 +5629,11 @@ watch(
                 {{ steps[currentStep - 1]?.title || t("booking") }}
               </h1>
             </div>
+            <span
+              class="shrink-0 text-xs font-medium tabular-nums text-[var(--bk-faint)]"
+            >
+              {{ currentStep }}/{{ totalSteps }}
+            </span>
           </div>
           <div class="bk-progress-track">
             <div
@@ -5553,7 +5786,11 @@ watch(
 
       <!-- Theme Overview (shown in steps 2-4) -->
       <main class="bk-main space-y-6 sm:space-y-8">
-        <Transition :name="transitionName" mode="out-in">
+        <Transition
+          :name="transitionName"
+          mode="out-in"
+          @before-enter="onStepBeforeEnter"
+        >
           <!-- Step 1: Themes / Packages -->
           <div v-if="currentStep === 1" :key="1">
             <p class="mb-4 text-sm font-medium text-[var(--bk-muted)]">
@@ -6090,7 +6327,10 @@ watch(
                           ? 'bk-date-chip--selected'
                           : 'bk-date-chip--idle'
                     "
-                    @click="!d.isBlackout && selectDate(d.date)"
+                    @click="
+                      !d.isBlackout &&
+                        selectDate(d.date, { scrollToTime: true })
+                    "
                   >
                     <span
                       class="text-[11px] capitalize"
@@ -6161,22 +6401,37 @@ watch(
                 v-if="isSpecialDateSelected && selectedDateInfo"
                 class="bk-special-callout"
               >
-                <div class="flex items-center gap-1.5 font-semibold">
-                  <Sparkles class="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
-                  <span>{{ t("specialDate") }}</span>
-                </div>
                 <div
                   v-for="(line, idx) in specialDateCalloutLines"
                   :key="idx"
-                  class="space-y-0.5"
+                  class="bk-special-callout-row"
                 >
-                  <p class="font-medium tabular-nums">{{ line.title }}</p>
-                  <p
-                    v-if="line.detail"
-                    class="text-xs font-medium text-amber-800/80"
+                  <div class="flex min-w-0 items-center gap-2">
+                    <span class="bk-date-legend-dot" aria-hidden="true" />
+                    <span class="truncate text-sm font-medium text-neutral-900">
+                      {{ line.label }}
+                    </span>
+                  </div>
+                  <div
+                    v-if="line.priceText || line.diffText"
+                    class="flex shrink-0 items-baseline gap-1.5 text-sm tabular-nums"
                   >
-                    {{ line.detail }}
-                  </p>
+                    <span
+                      v-if="line.diffText"
+                      class="text-xs font-medium"
+                      :class="
+                        line.isDiscount ? 'text-emerald-700' : 'text-amber-700'
+                      "
+                    >
+                      {{ line.diffText }}
+                    </span>
+                    <span
+                      v-if="line.priceText"
+                      class="font-semibold text-neutral-900"
+                    >
+                      {{ line.priceText }}
+                    </span>
+                  </div>
                 </div>
               </div>
             </section>
@@ -6227,8 +6482,17 @@ watch(
                 </p>
               </div>
 
-              <div v-if="loadingSlots" class="flex justify-center py-8">
-                <Loader2 class="h-5 w-5 animate-spin text-[var(--bk-faint)]" />
+              <div
+                v-if="loadingSlots"
+                class="grid grid-cols-3 gap-2 sm:gap-2.5"
+                aria-busy="true"
+                :aria-label="t('loading')"
+              >
+                <div
+                  v-for="i in 6"
+                  :key="`slot-skeleton-${i}`"
+                  class="h-[3.25rem] animate-pulse rounded-[var(--bk-radius-sm)] bg-[var(--bk-surface)]"
+                />
               </div>
 
               <div
@@ -6303,7 +6567,7 @@ watch(
                   packageAutoReorderNotice &&
                   selectedDate
                 "
-                class="rounded-[var(--bk-radius)] bg-amber-50 px-3 py-2 text-xs font-medium text-amber-900"
+                class="rounded-[var(--bk-radius-sm)] border border-[var(--bk-border)] bg-[var(--bk-surface)] px-3 py-2 text-xs font-medium text-[var(--bk-muted)]"
               >
                 {{ t("packageAutoReordered") }}
               </p>
@@ -7052,7 +7316,7 @@ watch(
                 <div
                   v-for="session in packageSummarySessions"
                   :key="`cust-pkg-${session.sequence}`"
-                  class="flex items-center justify-between gap-3 rounded-xl border border-[#E5E0D5] bg-white px-3 py-2.5"
+                  class="flex items-center justify-between gap-3 rounded-[var(--bk-radius-sm)] border border-[var(--bk-border)] bg-white px-3 py-2.5"
                 >
                   <div class="min-w-0 flex-1">
                     <div class="flex items-center gap-2">
@@ -7094,7 +7358,7 @@ watch(
 
               <button
                 type="button"
-                class="flex w-full items-center justify-between gap-3 rounded-xl border border-[#E5E0D5] bg-white px-3 py-2.5 text-left transition-colors hover:border-neutral-900"
+                class="flex w-full items-center justify-between gap-3 rounded-[var(--bk-radius-sm)] border border-[var(--bk-border)] bg-white px-3 py-2.5 text-left transition-colors hover:border-neutral-900"
                 @click="editPackageDetailsFromSummary"
               >
                 <span class="min-w-0">
@@ -8137,9 +8401,9 @@ watch(
 
             <div
               v-if="confirmedSlot && holdExpiresAt"
-              class="flex items-center gap-2 rounded-xl border border-amber-100/80 bg-amber-50/70 px-3 py-2 text-sm font-medium text-amber-800"
+              class="flex items-center gap-2 rounded-[var(--bk-radius)] border border-[var(--bk-border)] bg-[#f6f3eb] px-3.5 py-2 text-xs font-medium text-[#78552b]"
             >
-              <Clock class="h-3.5 w-3.5" />
+              <Clock class="h-3.5 w-3.5 shrink-0" />
               <span>
                 {{ t("slotReservedFor").split("{time}")[0] }}
                 <span class="tabular-nums">{{ holdCountdown }}</span>
@@ -8286,6 +8550,27 @@ watch(
                 </div>
 
                 <div class="bk-summary-extras mt-3">
+                  <div
+                    v-if="packageSpecialPricingApplied !== 0"
+                    class="bk-summary-extra-row"
+                  >
+                    <span class="text-neutral-500">
+                      {{ packageSpecialPricingApplied > 0 ? "+" : "-" }}
+                      {{ packageSpecialPricingLabel || t("specialDate") }}
+                    </span>
+                    <span
+                      class="font-medium tabular-nums"
+                      :class="
+                        packageSpecialPricingApplied > 0
+                          ? 'text-neutral-900'
+                          : 'text-green-600'
+                      "
+                    >
+                      {{ packageSpecialPricingApplied > 0 ? "+" : "-" }}RM{{
+                        formatPriceWhole(Math.abs(packageSpecialPricingApplied))
+                      }}
+                    </span>
+                  </div>
                   <div class="bk-summary-extra-row items-center">
                     <span class="text-neutral-500">
                       {{ t("paxCount") }}
@@ -9411,48 +9696,54 @@ watch(
   animation: gradient 3s ease infinite;
 }
 
-/* Slide Left Transition (Next Step) */
+/* Step Transitions: crisp editorial glide */
 .slide-left-enter-active,
-.slide-left-leave-active {
-  transition: all 0.3s ease-in-out;
+.slide-right-enter-active {
+  transition: opacity 220ms cubic-bezier(0.22, 1, 0.36, 1),
+    transform 220ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.slide-left-leave-active,
+.slide-right-leave-active {
+  transition: opacity 150ms ease-out, transform 150ms ease-out;
 }
 
 .slide-left-enter-from {
   opacity: 0;
-  transform: translateX(100%);
+  transform: translateX(14px);
 }
 
 .slide-left-leave-to {
   opacity: 0;
-  transform: translateX(-100%);
-}
-
-.slide-left-enter-to,
-.slide-left-leave-from {
-  opacity: 1;
-  transform: translateX(0);
-}
-
-/* Slide Right Transition (Previous Step) */
-.slide-right-enter-active,
-.slide-right-leave-active {
-  transition: all 0.3s ease-in-out;
+  transform: translateX(-14px);
 }
 
 .slide-right-enter-from {
   opacity: 0;
-  transform: translateX(-100%);
+  transform: translateX(-14px);
 }
 
 .slide-right-leave-to {
   opacity: 0;
-  transform: translateX(100%);
+  transform: translateX(14px);
 }
 
+.slide-left-enter-to,
+.slide-left-leave-from,
 .slide-right-enter-to,
 .slide-right-leave-from {
   opacity: 1;
   transform: translateX(0);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .slide-left-enter-active,
+  .slide-left-leave-active,
+  .slide-right-enter-active,
+  .slide-right-leave-active {
+    transition-duration: 0.01ms !important;
+    transform: none !important;
+  }
 }
 
 /* Prose styling for markdown content (terms & conditions) */
