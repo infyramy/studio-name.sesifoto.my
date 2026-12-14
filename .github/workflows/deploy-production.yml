@@ -3,57 +3,168 @@ name: Deploy Production
 on:
   push:
     branches: [main]
+  pull_request:
+    branches: [main]
   workflow_dispatch:
 
+permissions:
+  contents: read
+
 concurrency:
-  group: client-app-production
-  cancel-in-progress: true
+  group: ${{ github.ref == 'refs/heads/main' && 'client-app-production' || format('client-app-ci-{0}', github.ref) }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
-  build-and-deploy:
-    # only main branch may deploy to production
-    if: github.ref == 'refs/heads/main'
+  verify-pr:
+    if: github.event_name == 'pull_request'
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
-        with:
-          ref: main
+
+      - name: Resolve verified commit SHA
+        id: meta
+        run: |
+          set -euo pipefail
+          COMMIT_SHA="$(git rev-parse HEAD)"
+          echo "commit_sha=${COMMIT_SHA}" >> "$GITHUB_OUTPUT"
+          echo "Verified commit SHA: ${COMMIT_SHA}"
 
       - uses: pnpm/action-setup@v4
         with:
-          version: 9
+          version: 12.18.0
 
       - uses: actions/setup-node@v4
         with:
-          node-version: 22
+          node-version: 24
           cache: pnpm
 
       - name: Install dependencies
         run: pnpm install --frozen-lockfile
 
-      # vite.config.ts writes dist/version.json from VITE_APP_BUILD_ID
-      - name: Build
+      - name: Security audit (prod + scoped full audit)
         run: |
-          set -euo pipefail
-          pnpm run build:skip-check
-          test -f dist/version.json
-          cat dist/version.json
+          node scripts/test-audit-check.mjs
+          node scripts/audit-check.mjs
+
+      - name: Application TypeScript typecheck (temporarily non-blocking)
+        id: typecheck
+        continue-on-error: true
+        run: pnpm exec vue-tsc -p tsconfig.app.json --noEmit
+        env:
+          NODE_OPTIONS: --max-old-space-size=4096
+
+      - name: Report TypeScript typecheck status
+        if: steps.typecheck.outcome == 'failure'
+        run: echo "::warning title=TypeScript Typecheck Failed::Application vue-tsc reported errors (temporarily non-blocking; see typecheck logs)."
+
+      - name: Build production frontend
+        run: pnpm run build:skip-check
         env:
           VITE_API_URL: https://api.sesifoto.my
-          VITE_APP_BUILD_ID: ${{ github.sha }}
+          VITE_APP_BUILD_ID: ${{ steps.meta.outputs.commit_sha }}
 
-      - name: Setup SSH
+      - name: Verify production build
+        run: node scripts/verify-build.mjs dist
+        env:
+          BUILD_ID: ${{ steps.meta.outputs.commit_sha }}
+
+      - name: Run deployment regression tests
+        run: python3 scripts/test-deploy-system.py
+
+  verify-and-deploy:
+    if: (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    outputs:
+      commit_sha: ${{ steps.meta.outputs.commit_sha }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Resolve verified commit SHA
+        id: meta
+        run: |
+          set -euo pipefail
+          COMMIT_SHA="$(git rev-parse HEAD)"
+          echo "commit_sha=${COMMIT_SHA}" >> "$GITHUB_OUTPUT"
+          echo "Verified commit SHA: ${COMMIT_SHA}"
+
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 12.18.0
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: pnpm
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Security audit (prod + scoped full audit)
+        run: |
+          node scripts/test-audit-check.mjs
+          node scripts/audit-check.mjs
+
+      - name: Application TypeScript typecheck (temporarily non-blocking)
+        id: typecheck
+        continue-on-error: true
+        run: pnpm exec vue-tsc -p tsconfig.app.json --noEmit
+        env:
+          NODE_OPTIONS: --max-old-space-size=4096
+
+      - name: Report TypeScript typecheck status
+        if: steps.typecheck.outcome == 'failure'
+        run: echo "::warning title=TypeScript Typecheck Failed::Application vue-tsc reported errors (temporarily non-blocking; see typecheck logs)."
+
+      - name: Build production frontend
+        run: pnpm run build:skip-check
+        env:
+          VITE_API_URL: https://api.sesifoto.my
+          VITE_APP_BUILD_ID: ${{ steps.meta.outputs.commit_sha }}
+
+      - name: Verify production build
+        run: node scripts/verify-build.mjs dist
+        env:
+          BUILD_ID: ${{ steps.meta.outputs.commit_sha }}
+
+      - name: Run deployment regression tests
+        run: python3 scripts/test-deploy-system.py
+
+      - name: Package verified release bundle (artifact-free)
+        run: |
+          set -euo pipefail
+          mkdir -p bundle-out
+          tar -czf bundle-out/release-bundle.tar.gz \
+            dist \
+            scripts/deploy-production.sh \
+            scripts/manage-releases.py \
+            scripts/verify-build.mjs
+          (cd bundle-out && sha256sum release-bundle.tar.gz > release-bundle.tar.gz.sha256)
+
+      - name: Setup SSH with pinned host key
         env:
           SSH_PRIVATE_KEY: ${{ secrets.SSH_KEY }}
           SSH_HOST: ${{ secrets.SSH_HOST }}
+          SSH_HOST_PUBLIC_KEY: ${{ secrets.SSH_HOST_PUBLIC_KEY }}
         run: |
           set -euo pipefail
           if [ -z "${SSH_PRIVATE_KEY:-}" ]; then
             echo "::error::Secret SSH_KEY is empty."
             exit 1
           fi
+          if [ -z "${SSH_HOST:-}" ]; then
+            echo "::error::Secret SSH_HOST is empty."
+            exit 1
+          fi
+          if [ -z "${SSH_HOST_PUBLIC_KEY:-}" ]; then
+            echo "::error::Secret SSH_HOST_PUBLIC_KEY is empty."
+            exit 1
+          fi
+
           mkdir -p ~/.ssh
           chmod 700 ~/.ssh
+
           printf '%s\n' "$SSH_PRIVATE_KEY" | tr -d '\r' > ~/.ssh/deploy_key
           chmod 600 ~/.ssh/deploy_key
 
@@ -66,41 +177,119 @@ jobs:
             exit 1
           fi
 
-          ssh-keyscan -H "$SSH_HOST" >> ~/.ssh/known_hosts
+          CLEAN_HOST_KEY="$(printf '%s' "$SSH_HOST_PUBLIC_KEY" | tr -d '\r\n')"
+          if ! printf '%s\n' "$CLEAN_HOST_KEY" | grep -qE '^(ssh-(ed25519|rsa|dss)|ecdsa-sha2-nistp(256|384|521)|sk-ssh-ed25519@openssh\.com|sk-ecdsa-sha2-nistp256@openssh\.com) [A-Za-z0-9+/=]+( .*)?$'; then
+            echo "::error::SSH_HOST_PUBLIC_KEY must be a valid raw SSH public key (e.g. 'ssh-ed25519 BASE64_KEY')."
+            exit 1
+          fi
 
-      - name: Clean remote + rsync dist to production
+          printf '%s %s\n' "$SSH_HOST" "$CLEAN_HOST_KEY" > ~/.ssh/known_hosts
+          chmod 600 ~/.ssh/known_hosts
+
+      - name: Upload, verify, activate, and clean up in one locked transaction
         env:
           SSH_HOST: ${{ secrets.SSH_HOST }}
           SSH_USER: ${{ secrets.SSH_USER }}
-          # Separate from staging's REMOTE_PATH var so they never collide
-          REMOTE_PATH: ${{ vars.PROD_REMOTE_PATH || '/home/slug.sesifoto.my' }}
+          BUILD_ID: ${{ steps.meta.outputs.commit_sha }}
+          RELEASE_ID: ${{ steps.meta.outputs.commit_sha }}-${{ github.run_id }}-${{ github.run_attempt }}
         run: |
           set -euo pipefail
           DEPLOY_KEY="${HOME}/.ssh/deploy_key"
-          SSH_OPTS="-i ${DEPLOY_KEY} -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes -o BatchMode=yes -o PasswordAuthentication=no -o PreferredAuthentications=publickey -o ConnectTimeout=30"
+          SSH_OPTS=(-i "${DEPLOY_KEY}" -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes -o BatchMode=yes -o PasswordAuthentication=no -o PreferredAuthentications=publickey -o ConnectTimeout=30)
+          REMOTE_PATH="/home/slug.sesifoto.my"
+          BUNDLE_SHA256="$(awk '{print $1}' bundle-out/release-bundle.tar.gz.sha256)"
 
-          # Nginx root is .../dist — deploy build there.
-          # Also drop old source leftovers at project root (keep dist + .well-known).
-          ssh ${SSH_OPTS} "${SSH_USER}@${SSH_HOST}" bash -s <<EOF
-          set -euo pipefail
-          mkdir -p '${REMOTE_PATH}/dist'
-          shopt -s nullglob dotglob
-          for item in '${REMOTE_PATH}'/* '${REMOTE_PATH}'/.[!.]* '${REMOTE_PATH}'/..?*; do
-            [ -e "\$item" ] || continue
-            base=\$(basename "\$item")
-            case "\$base" in
-              .|..) continue ;;
-              dist|.well-known) continue ;;
-              *)
-                echo "Removing leftover: \$base"
-                rm -rf -- "\$item"
-                ;;
-            esac
-          done
-          shopt -u nullglob dotglob
-          EOF
+          # shellcheck disable=SC2029
+          ssh "${SSH_OPTS[@]}" "${SSH_USER}@${SSH_HOST}" \
+            "set -euo pipefail; \
+             ROOT='${REMOTE_PATH}'; \
+             [[ -d \"\$ROOT\" && ! -L \"\$ROOT\" ]]; \
+             exec 9>\"\$ROOT/.deploy.lock\"; \
+             flock -w 300 9; \
+             mkdir -p \"\$ROOT/incoming\"; \
+             TMP_DIR=\"\$(mktemp -d \"\$ROOT/incoming/.tx-${RELEASE_ID}.XXXXXX\")\"; \
+             TMP_BUNDLE=\"\$TMP_DIR/release-bundle.tar.gz\"; \
+             trap 'rm -rf \"\$TMP_DIR\"' EXIT; \
+             cat > \"\$TMP_BUNDLE\"; \
+             echo \"${BUNDLE_SHA256}  \$TMP_BUNDLE\" | sha256sum -c - >/dev/null; \
+             python3 - \"\$TMP_BUNDLE\" \"\$TMP_DIR\" <<'PY_BOOTSTRAP'
+             import os, pathlib, shutil, sys, tarfile
+             bundle, out_dir = pathlib.Path(sys.argv[1]), pathlib.Path(sys.argv[2])
+             allowed_scripts = {
+                 'scripts/deploy-production.sh',
+                 'scripts/manage-releases.py',
+                 'scripts/verify-build.mjs',
+             }
+             seen = set()
+             found_scripts = set()
+             with tarfile.open(bundle, 'r:gz') as tf:
+                 members = tf.getmembers()
+                 if not members:
+                     raise SystemExit('Empty release archive')
+                 for m in members:
+                     if m.issym() or m.islnk() or m.ischr() or m.isblk() or m.isfifo() or m.isdev():
+                         raise SystemExit(f'Unsafe tar member type: {m.name}')
+                     rel = pathlib.PurePosixPath(m.name)
+                     if rel.is_absolute() or '..' in rel.parts or not rel.parts:
+                         raise SystemExit(f'Unsafe tar member path: {m.name}')
+                     norm = rel.as_posix()
+                     if norm in seen:
+                         raise SystemExit(f'Duplicate archive entry: {norm}')
+                     seen.add(norm)
+                     if norm != 'dist' and not norm.startswith('dist/') and norm != 'scripts' and norm not in allowed_scripts:
+                         raise SystemExit(f'Unexpected archive entry: {norm}')
+                     if norm in allowed_scripts:
+                         if not m.isfile() or m.size <= 0:
+                             raise SystemExit(f'Invalid script entry: {norm}')
+                         found_scripts.add(norm)
+                 if found_scripts != allowed_scripts:
+                     raise SystemExit(f'Missing required scripts: {sorted(allowed_scripts - found_scripts)}')
+                 for norm in sorted(allowed_scripts):
+                     m = tf.getmember(norm)
+                     dest = out_dir / norm
+                     dest.parent.mkdir(parents=True, exist_ok=True)
+                     with tf.extractfile(m) as src_f, dest.open('wb') as dst_f:
+                         shutil.copyfileobj(src_f, dst_f)
+                     os.chmod(dest, 0o755 if norm.endswith(('.sh', '.py')) else 0o644)
+             PY_BOOTSTRAP
+             bash \"\$TMP_DIR/scripts/deploy-production.sh\" deploy-bundle '${BUILD_ID}' '${RELEASE_ID}' '${BUNDLE_SHA256}' < \"\$TMP_BUNDLE\"" \
+            < bundle-out/release-bundle.tar.gz
 
-          rsync -avz --delete \
-            -e "ssh ${SSH_OPTS}" \
-            ./dist/ \
-            "${SSH_USER}@${SSH_HOST}:${REMOTE_PATH}/dist/"
+  notify-result:
+    needs: [verify-and-deploy]
+    if: always() && (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Notify deployment result
+        continue-on-error: true
+        env:
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+          DEPLOY_RESULT: ${{ needs.verify-and-deploy.result }}
+          COMMIT_SHA: ${{ needs.verify-and-deploy.outputs.commit_sha || github.sha }}
+          RELEASE_ID: ${{ needs.verify-and-deploy.outputs.commit_sha || github.sha }}-${{ github.run_id }}-${{ github.run_attempt }}
+        run: |
+          if [ -z "${TELEGRAM_BOT_TOKEN:-}" ] || [ -z "${TELEGRAM_CHAT_ID:-}" ]; then
+            echo "Telegram secrets not configured; skipping notification."
+            exit 0
+          fi
+
+          if [ "$DEPLOY_RESULT" = "success" ]; then
+            STATUS="✅ SUCCESSFUL"
+          else
+            STATUS="🚨 FAILED"
+          fi
+
+          MESSAGE="SESIFOTO STUDIO DEPLOYMENT ${STATUS}
+          Repository: ${GITHUB_REPOSITORY}
+          Commit: ${COMMIT_SHA}
+          Release ID: ${RELEASE_ID}
+          Result: ${DEPLOY_RESULT}
+          Run: ${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}"
+
+          curl --silent --show-error --fail-with-body \
+            --request POST \
+            --data-urlencode "chat_id=${TELEGRAM_CHAT_ID}" \
+            --data-urlencode "text=${MESSAGE}" \
+            "https://api.telegram.org/bot${TELEGRAM_BOT_TOKEN}/sendMessage" > /dev/null
