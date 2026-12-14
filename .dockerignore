@@ -31,9 +31,9 @@ yarn-debug.log*
 yarn-error.log*
 pnpm-debug.log*
 
-# Lock files (keep yarn.lock)
+# Lock files (keep pnpm-lock.yaml)
 package-lock.json
-pnpm-lock.yaml
+yarn.lock
 
 # Documentation
 README.md

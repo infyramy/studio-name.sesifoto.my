@@ -1,20 +1,23 @@
 # Stage 1: Build the Vue application
-FROM node:20-alpine AS builder
+FROM node:24-alpine AS builder
 
 # Set working directory
 WORKDIR /app
 
+# Enable pnpm matching packageManager
+RUN corepack enable && corepack prepare pnpm@12.18.0 --activate
+
 # Copy package files
-COPY package.json yarn.lock ./
+COPY package.json pnpm-lock.yaml pnpm-workspace.yaml ./
 
 # Install dependencies
-RUN yarn install --frozen-lockfile --production=false
+RUN pnpm install --frozen-lockfile
 
 # Copy source code
 COPY . .
 
 # Build the application (skip type checking for faster builds)
-RUN yarn build:skip-check
+RUN pnpm run build:skip-check
 
 # Stage 2: Serve with Nginx
 FROM nginx:alpine

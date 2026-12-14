@@ -102,6 +102,9 @@ export default defineConfig({
     }),
     emitVersionFile(),
   ],
+  build: {
+    manifest: true,
+  },
   resolve: {
     alias: {
       '@': path.resolve(__dirname, './src'),
