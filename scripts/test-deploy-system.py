@@ -670,6 +670,130 @@ with tarfile.open(bundle, 'r:gz') as tf:
         (fake_nvm / "nvm.sh").write_text('nvm() { return 3; }\n')
         self.assertEqual(self.run_deploy(bid_a, rid_a, extra_env={"NVM_DIR": str(fake_nvm)}).returncode, 0)
 
+    def test_13_exact_github_actions_workflow_ssh_transaction(self):
+        workflow_path = SCRIPTS_DIR.parent / ".github" / "workflows" / "deploy-production.yml"
+        if not workflow_path.is_file():
+            self.skipTest("Workflow file not mounted in container")
+
+        # Extract the exact 'run: |' block from the workflow step in pure Python
+        wf_lines = workflow_path.read_text().splitlines()
+        marker = "      - name: Upload, verify, activate, and clean up in one locked transaction"
+        idx = wf_lines.index(marker) + 1
+        while idx < len(wf_lines) and wf_lines[idx].strip() != "run: |":
+            idx += 1
+        self.assertLess(idx, len(wf_lines), "run: | block not found")
+        idx += 1
+        block = []
+        while idx < len(wf_lines):
+            line = wf_lines[idx]
+            if line.strip() == "":
+                block.append("")
+            elif line.startswith("          "):
+                block.append(line[10:])
+            else:
+                break
+            idx += 1
+        extracted = "\n".join(block) + "\n"
+
+        # Redirect only the remote path constant to our isolated temp root
+        step_script = extracted.replace(
+            'REMOTE_PATH="/home/slug.sesifoto.my"',
+            f'REMOTE_PATH={str(self.root)!r}',
+        )
+
+        # Mock ssh binary that skips SSH options + user@host and runs the exact remote command locally with stdin intact
+        mock_bin = Path(self.tmp.name) / "mock-ssh-bin"
+        mock_bin.mkdir()
+        (mock_bin / "ssh").write_text(
+            "#!/usr/bin/env python3\n"
+            "import subprocess, sys\n"
+            "args = sys.argv[1:]\n"
+            "i = 0\n"
+            "while i < len(args):\n"
+            "    if args[i] in ('-i', '-o'):\n"
+            "        i += 2\n"
+            "        continue\n"
+            "    break\n"
+            "# args[i] is user@host, args[i+1] is the remote command\n"
+            "remote_cmd = args[i + 1]\n"
+            "raise SystemExit(subprocess.run(['bash', '-c', remote_cmd], stdin=sys.stdin).returncode)\n"
+        )
+        os.chmod(mock_bin / "ssh", 0o755)
+
+        # Prepare runner workspace with bundle-out/release-bundle.tar.gz and .sha256
+        runner_dir = Path(self.tmp.name) / "gh-runner"
+        (runner_dir / "bundle-out").mkdir(parents=True)
+        (runner_dir / "ci" / "scripts").mkdir(parents=True)
+
+        self.seed_legacy_dist("a", {"legacy.js": b"legacy-v1"})
+        bid_b = make_build_id("b")
+        rid_b = make_release_id("b", 701, 1)
+        populate_build(runner_dir / "ci" / "dist", bid_b, {"app.js": b"app-v2"}, workbox_name="workbox-bbbb2222.js")
+        for name in ("deploy-production.sh", "manage-releases.py", "verify-build.mjs"):
+            shutil.copy2(SCRIPTS_DIR / name, runner_dir / "ci" / "scripts" / name)
+
+        bundle = runner_dir / "bundle-out" / "release-bundle.tar.gz"
+        with tarfile.open(bundle, "w:gz") as tf:
+            tf.add(runner_dir / "ci" / "dist", arcname="dist")
+            for name in ("deploy-production.sh", "manage-releases.py", "verify-build.mjs"):
+                tf.add(runner_dir / "ci" / "scripts" / name, arcname=f"scripts/{name}")
+        sha = hashlib.sha256(bundle.read_bytes()).hexdigest()
+        (runner_dir / "bundle-out" / "release-bundle.tar.gz.sha256").write_text(f"{sha}  release-bundle.tar.gz\n")
+
+        wf_env = self.env({
+            "HOME": str(runner_dir),
+            "PATH": f"{mock_bin}:{os.environ['PATH']}",
+            "SSH_HOST": "mock.local",
+            "SSH_USER": "deploy",
+            "BUILD_ID": bid_b,
+            "RELEASE_ID": rid_b,
+        })
+        (runner_dir / ".ssh").mkdir()
+        (runner_dir / ".ssh" / "deploy_key").write_text("mock-key")
+
+        # 1) Successful first legacy migration via exact workflow SSH step
+        res_ok = subprocess.run(["bash", "-c", step_script], cwd=runner_dir, env=wf_env, capture_output=True, text=True)
+        self.assertEqual(res_ok.returncode, 0, res_ok.stderr + res_ok.stdout)
+        self.assertEqual((self.root / "dist").resolve(), (self.root / "releases" / rid_b).resolve())
+        self.assertTrue((self.root / f".dist-exchange-{rid_b}").is_dir())
+        self.assertTrue((self.root / "tooling" / "current" / "deploy-production.sh").is_file())
+
+        # 2) Checksum mismatch rejected before extraction
+        (runner_dir / "bundle-out" / "release-bundle.tar.gz.sha256").write_text(f"{'0'*64}  release-bundle.tar.gz\n")
+        res_bad_sha = subprocess.run(["bash", "-c", step_script], cwd=runner_dir, env=wf_env, capture_output=True, text=True)
+        self.assertNotEqual(res_bad_sha.returncode, 0)
+
+        # 3) Unsafe archive (unexpected entry) rejected by PY_BOOTSTRAP before extraction
+        bad_bundle = runner_dir / "bundle-out" / "release-bundle.tar.gz"
+        with tarfile.open(bad_bundle, "w:gz") as tf:
+            ti = tarfile.TarInfo("evil.txt")
+            ti.size = 4
+            tf.addfile(ti, io.BytesIO(b"evil"))
+        bad_sha = hashlib.sha256(bad_bundle.read_bytes()).hexdigest()
+        (runner_dir / "bundle-out" / "release-bundle.tar.gz.sha256").write_text(f"{bad_sha}  release-bundle.tar.gz\n")
+        res_unsafe = subprocess.run(["bash", "-c", step_script], cwd=runner_dir, env=wf_env, capture_output=True, text=True)
+        self.assertNotEqual(res_unsafe.returncode, 0)
+        self.assertIn("Unexpected archive entry", res_unsafe.stderr)
+
+        # 4) Rollback via exact workflow step when new build fails HTTP health check
+        bid_c = make_build_id("c")
+        rid_c = make_release_id("c", 702, 1)
+        populate_build(runner_dir / "ci" / "dist", bid_c, {"c.js": b"c-v3"}, workbox_name="workbox-cccc3333.js")
+        with tarfile.open(bundle, "w:gz") as tf:
+            tf.add(runner_dir / "ci" / "dist", arcname="dist")
+            for name in ("deploy-production.sh", "manage-releases.py", "verify-build.mjs"):
+                tf.add(runner_dir / "ci" / "scripts" / name, arcname=f"scripts/{name}")
+        sha_c = hashlib.sha256(bundle.read_bytes()).hexdigest()
+        (runner_dir / "bundle-out" / "release-bundle.tar.gz.sha256").write_text(f"{sha_c}  release-bundle.tar.gz\n")
+        wf_env["BUILD_ID"] = bid_c
+        wf_env["RELEASE_ID"] = rid_c
+        self.server.fail_build_id = bid_c
+
+        res_rb = subprocess.run(["bash", "-c", step_script], cwd=runner_dir, env=wf_env, capture_output=True, text=True)
+        self.assertNotEqual(res_rb.returncode, 0)
+        self.assertEqual((self.root / "dist").resolve(), (self.root / "releases" / rid_b).resolve())
+        self.assertEqual(json.loads((self.root / "deployment-state" / f"{rid_c}.json").read_text())["status"], "failed")
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
