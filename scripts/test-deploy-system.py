@@ -8,11 +8,13 @@ import json
 import os
 import shutil
 import signal
+import socket
 import socketserver
 import subprocess
 import tarfile
 import tempfile
 import threading
+import time
 import unittest
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -109,9 +111,10 @@ def populate_build(
 class MockStudioServer:
     def __init__(self, root: Path):
         self.root = root
-        self.mode = "live"  # "live", "fail", "spa_fallback_for_sw", "spa_fallback_for_js"
+        self.mode = "live"
         self.fail_build_id = None
         self.on_build_hit_callback = None
+        self.seen_requests = []
         self.server = None
         self.thread = None
 
@@ -130,13 +133,79 @@ class MockStudioServer:
                 pass
 
             def do_GET(self):
+                parent.seen_requests.append({
+                    "path": self.path,
+                    "user_agent": self.headers.get("User-Agent", ""),
+                    "cache_control": self.headers.get("Cache-Control", ""),
+                })
+
+                if parent.mode == "slow":
+                    time.sleep(2.0)
+
                 if parent.mode == "fail":
                     self.send_response(503)
                     self.end_headers()
                     return
 
+                if parent.mode == "403_cf":
+                    body = b"error code: 1010"
+                    self.send_response(403)
+                    self.send_header("Content-Type", "text/plain; charset=utf-8")
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+                    return
+
+                if parent.mode == "redirect":
+                    self.send_response(302)
+                    self.send_header("Location", "https://example.com/blocked")
+                    self.send_header("Content-Type", "text/html; charset=utf-8")
+                    self.end_headers()
+                    return
+
                 live = parent.root / "dist"
                 path = self.path.split("?", 1)[0]
+
+                if parent.mode == "bad_build_id" and path == "/version.json":
+                    body = json.dumps({"buildId": "0" * 40}).encode("utf-8")
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json; charset=utf-8")
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+                    return
+
+                if parent.mode == "invalid_json" and path == "/version.json":
+                    body = b"{not-valid-json"
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json; charset=utf-8")
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+                    return
+
+                if parent.mode == "plain_text_js" and path.startswith("/assets/"):
+                    body = b"not javascript"
+                    self.send_response(200)
+                    self.send_header("Content-Type", "text/plain; charset=utf-8")
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+                    return
+
+                if parent.mode == "bad_workbox" and path.startswith("/workbox-"):
+                    self.send_response(404)
+                    self.end_headers()
+                    return
+
+                if parent.mode == "invalid_manifest" and path == "/manifest.webmanifest":
+                    body = json.dumps({"name": "SESIFOTO", "icons": []}).encode("utf-8")
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/manifest+json; charset=utf-8")
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+                    return
 
                 if (parent.mode == "spa_fallback_for_sw" and path == "/sw.js") or (
                     parent.mode == "spa_fallback_for_js" and path.startswith("/assets/")
@@ -872,6 +941,139 @@ with tarfile.open(bundle, 'r:gz') as tf:
         res_rb = subprocess.run(["bash", "-c", step_script], cwd=runner_dir, env=wf_env, capture_output=True, text=True)
         self.assertNotEqual(res_rb.returncode, 0)
         self.assertEqual((self.root / "dist").resolve(), (self.root / "releases" / rid_b).resolve())
+        self.assertEqual(json.loads((self.root / "deployment-state" / f"{rid_c}.json").read_text())["status"], "failed")
+
+    def _run_health_check_only(self, build_id: str, extra_env: dict | None = None) -> subprocess.CompletedProcess:
+        merged_extra = {"STUDIO_HEALTH_ATTEMPTS": "1", "STUDIO_HEALTH_DELAY": "0"}
+        if extra_env:
+            merged_extra.update(extra_env)
+        env = self.env(merged_extra)
+        # Call health_check directly by extracting its definition from deploy-production.sh
+        helper = (
+            "set -Eeuo pipefail\n"
+            'PUBLIC_URL="${STUDIO_PUBLIC_URL}"\n'
+            'log() { echo "[DEPLOY] $*"; }\n'
+            'fail() { echo "[ERROR] $*" >&2; exit 1; }\n'
+            f'eval "$(sed -n "/^health_check()/,/^}}/p" "{DEPLOY_SH}")"\n'
+            f'health_check "{build_id}"\n'
+        )
+        return subprocess.run(["bash", "-c", helper], env=env, capture_output=True, text=True)
+
+    def test_14_curl_health_check_transport_validations_and_diagnostics(self):
+        bid = make_build_id("a")
+        populate_build(self.root / "dist", bid)
+
+        # 1) Successful curl health check, verifying curl User-Agent, Cache-Control, and _cb query param
+        self.server.seen_requests.clear()
+        res_ok = self._run_health_check_only(bid)
+        self.assertEqual(res_ok.returncode, 0, res_ok.stderr + res_ok.stdout)
+        self.assertGreaterEqual(len(self.server.seen_requests), 7)
+        for req in self.server.seen_requests:
+            self.assertTrue(req["user_agent"].startswith("curl/"), f"Unexpected UA: {req['user_agent']}")
+            self.assertEqual(req["cache_control"], "no-cache")
+            self.assertIn(f"_cb={bid}", req["path"])
+
+        # 2) HTTP 403 rejection (Cloudflare 1010 style) with actionable diagnostics
+        self.server.mode = "403_cf"
+        res_403 = self._run_health_check_only(bid)
+        self.assertNotEqual(res_403.returncode, 0)
+        self.assertIn("attempt=1/1", res_403.stderr)
+        self.assertIn("endpoint=/version.json", res_403.stderr)
+        self.assertIn("http_status=403", res_403.stderr)
+        self.assertIn("curl_exit=0", res_403.stderr)
+
+        # 3) Redirect rejection (302 must not be followed)
+        self.server.mode = "redirect"
+        res_302 = self._run_health_check_only(bid)
+        self.assertNotEqual(res_302.returncode, 0)
+        self.assertIn("http_status=302", res_302.stderr)
+
+        # 4) Incorrect build ID
+        self.server.mode = "bad_build_id"
+        res_bid = self._run_health_check_only(bid)
+        self.assertNotEqual(res_bid.returncode, 0)
+        self.assertIn(f"expected={bid}", res_bid.stderr)
+        self.assertIn(f"actual={'0' * 40!r}", res_bid.stderr)
+
+        # 5) HTTP 200 with invalid JSON
+        self.server.mode = "invalid_json"
+        res_json = self._run_health_check_only(bid)
+        self.assertNotEqual(res_json.returncode, 0)
+        self.assertIn("invalid JSON in version.json", res_json.stderr)
+
+        # 6) HTTP 200 with non-JS plain text (tightened JS validation)
+        self.server.mode = "plain_text_js"
+        res_txt = self._run_health_check_only(bid)
+        self.assertNotEqual(res_txt.returncode, 0)
+        self.assertIn("endpoint=/assets/index.js", res_txt.stderr)
+        self.assertIn("missing JavaScript Content-Type", res_txt.stderr)
+
+        # 7) Missing Workbox dependency
+        self.server.mode = "bad_workbox"
+        res_wb = self._run_health_check_only(bid)
+        self.assertNotEqual(res_wb.returncode, 0)
+        self.assertIn(f"endpoint=/workbox-{bid[:8]}.js", res_wb.stderr)
+        self.assertIn("http_status=404", res_wb.stderr)
+
+        # 8) Invalid PWA manifest
+        self.server.mode = "invalid_manifest"
+        res_man = self._run_health_check_only(bid)
+        self.assertNotEqual(res_man.returncode, 0)
+        self.assertIn("endpoint=/manifest.webmanifest", res_man.stderr)
+        self.assertIn("missing required name or icons", res_man.stderr)
+
+        # 9) Request timeout handling
+        self.server.mode = "slow"
+        res_to = self._run_health_check_only(bid, {
+            "STUDIO_HEALTH_CONNECT_TIMEOUT": "1",
+            "STUDIO_HEALTH_REQUEST_TIMEOUT": "1",
+        })
+        self.assertNotEqual(res_to.returncode, 0)
+        self.assertIn("curl_exit=28", res_to.stderr)
+        self.server.mode = "live"
+
+        # 10) Connection failure handling (closed port)
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+            s.bind(("127.0.0.1", 0))
+            closed_port = s.getsockname()[1]
+        res_conn = self._run_health_check_only(bid, {
+            "STUDIO_PUBLIC_URL": f"http://127.0.0.1:{closed_port}",
+            "STUDIO_HEALTH_CONNECT_TIMEOUT": "1",
+            "STUDIO_HEALTH_REQUEST_TIMEOUT": "2",
+        })
+        self.assertNotEqual(res_conn.returncode, 0)
+        self.assertIn("curl_exit=7", res_conn.stderr)
+
+    def test_15_curl_health_check_failure_triggers_rollback(self):
+        self.seed_legacy_dist("a")
+        bid_a, rid_a = self.stage_incoming("a", 1, 1)
+        self.assertEqual(self.run_deploy(bid_a, rid_a).returncode, 0)
+
+        bid_b, rid_b = self.stage_incoming("b", 2, 1)
+        self.server.on_build_hit_callback = (bid_b, lambda: setattr(self.server, "mode", "403_cf"))
+        res_fail = self.run_deploy(bid_b, rid_b)
+        self.assertNotEqual(res_fail.returncode, 0)
+        self.assertIn("http_status=403", res_fail.stderr)
+        # Note: MockStudioServer stays in 403_cf during rollback health check too unless reset;
+        # verify unresolved activated state was preserved, then reset server and recover cleanly.
+        self.assertEqual(json.loads((self.root / "deployment-state" / f"{rid_b}.json").read_text())["status"], "activated")
+        self.server.mode = "live"
+        self.assertEqual(self.run_deploy("recover").returncode, 0)
+        self.assertEqual((self.root / "dist").resolve(), (self.root / "releases" / rid_a).resolve())
+
+        # Rollback succeeds automatically when only the new build fails health check (e.g. invalid manifest)
+        bid_c, rid_c = self.stage_incoming("c", 3, 1)
+        def trigger_manifest_fail_only_for_c():
+            self.server.mode = "invalid_manifest"
+        self.server.on_build_hit_callback = (bid_c, trigger_manifest_fail_only_for_c)
+        # Use fail_build_id or path-specific mode so rollback to rid_a passes health_check immediately:
+        self.server.mode = "live"
+        self.server.on_build_hit_callback = None
+        self.server.fail_build_id = bid_c
+        res_rb = self.run_deploy(bid_c, rid_c)
+        self.assertNotEqual(res_rb.returncode, 0)
+        self.assertIn("http_status=500", res_rb.stderr)
+        self.assertEqual((self.root / "dist").resolve(), (self.root / "releases" / rid_a).resolve())
         self.assertEqual(json.loads((self.root / "deployment-state" / f"{rid_c}.json").read_text())["status"], "failed")
 
 

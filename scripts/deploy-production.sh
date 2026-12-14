@@ -186,78 +186,176 @@ health_check() {
   local delay="${STUDIO_HEALTH_DELAY:-3}"
 
   for ((attempt = 1; attempt <= attempts; attempt++)); do
-    log "Health check attempt $attempt"
+    log "Health check attempt $attempt/$attempts for $expected"
 
-    if python3 - "$PUBLIC_URL" "$expected" <<'PY'
+    if python3 - "$PUBLIC_URL" "$expected" "$attempt" "$attempts" <<'PY'
 import json
+import os
 import re
+import subprocess
 import sys
-import urllib.request
+import tempfile
 
 base = sys.argv[1].rstrip("/")
 expected = sys.argv[2]
+attempt = sys.argv[3]
+attempts = sys.argv[4]
 
-def fetch(path):
-    sep = "&" if "?" in path else "?"
-    url = f"{base}{path}{sep}_cb={expected}"
-    req = urllib.request.Request(url, headers={"Cache-Control": "no-cache"})
-    with urllib.request.urlopen(req, timeout=15) as resp:
-        status = resp.getcode()
-        ctype = (resp.headers.get("Content-Type") or "").lower()
-        body = resp.read().decode("utf-8", errors="replace")
-        return status, ctype, body
-
-def is_js_response(ctype, body):
-    if "text/html" in ctype or body.lstrip().startswith("<!DOCTYPE") or body.lstrip().startswith("<html"):
-        return False
-    return ("javascript" in ctype or "ecmascript" in ctype) or len(body.strip()) > 0
+connect_timeout = os.environ.get("STUDIO_HEALTH_CONNECT_TIMEOUT", "5").strip()
+request_timeout = os.environ.get("STUDIO_HEALTH_REQUEST_TIMEOUT", "15").strip()
 
 try:
-    st, ct, ver_body = fetch("/version.json")
-    if st != 200 or ("json" not in ct and not ver_body.lstrip().startswith("{")):
-        raise SystemExit(1)
-    ver = json.loads(ver_body)
-    if ver.get("buildId") != expected:
-        raise SystemExit(1)
+    if float(connect_timeout) <= 0 or float(request_timeout) <= 0:
+        raise ValueError("timeouts must be positive")
+except ValueError:
+    print(
+        f"[HEALTH] attempt={attempt}/{attempts} endpoint=/ curl_exit=none http_status=none content_type=none error=invalid health check timeout configuration",
+        file=sys.stderr,
+    )
+    raise SystemExit(1)
 
-    st, ct, html_body = fetch("/")
-    if st != 200 or "text/html" not in ct or 'id="app"' not in html_body:
-        raise SystemExit(1)
+
+def report_failure(path, curl_exit, status, ctype, message):
+    st_text = str(status) if status else "none"
+    ct_text = ctype if ctype else "none"
+    ce_text = str(curl_exit) if curl_exit is not None else "none"
+    print(
+        f"[HEALTH] attempt={attempt}/{attempts} endpoint={path} curl_exit={ce_text} http_status={st_text} content_type={ct_text} error={message}",
+        file=sys.stderr,
+    )
+    raise SystemExit(1)
+
+
+def fetch(tmp_dir, path):
+    sep = "&" if "?" in path else "?"
+    url = f"{base}{path}{sep}_cb={expected}"
+    fd, body_path = tempfile.mkstemp(prefix="health-", dir=tmp_dir)
+    os.close(fd)
+    cmd = [
+        "curl",
+        "--silent",
+        "--show-error",
+        "--connect-timeout",
+        connect_timeout,
+        "--max-time",
+        request_timeout,
+        "-H",
+        "Cache-Control: no-cache",
+        "-o",
+        body_path,
+        "-w",
+        "%{http_code}\n%{content_type}",
+        url,
+    ]
+    proc = subprocess.run(cmd, capture_output=True, text=True, check=False)
+    lines = (proc.stdout or "").splitlines()
+    raw_status = lines[0].strip() if len(lines) >= 1 else ""
+    ctype = lines[1].strip().lower() if len(lines) >= 2 else ""
+    try:
+        status = int(raw_status)
+    except ValueError:
+        status = 0
+
+    if proc.returncode != 0:
+        err_text = " ".join((proc.stderr or "").strip().split())[:200] or "curl transport failed"
+        report_failure(path, proc.returncode, status, ctype, err_text)
+
+    if status != 200:
+        report_failure(path, proc.returncode, status, ctype, "unexpected HTTP status (expected 200)")
+
+    with open(body_path, "r", encoding="utf-8", errors="replace") as fh:
+        body = fh.read()
+    return status, ctype, body
+
+
+def validate_js_response(path, status, ctype, body):
+    stripped = body.lstrip()
+    if not stripped:
+        report_failure(path, 0, status, ctype, "empty JavaScript response body")
+    if (
+        "text/html" in ctype
+        or "application/json" in ctype
+        or "application/xml" in ctype
+        or "text/xml" in ctype
+    ):
+        report_failure(path, 0, status, ctype, "unexpected non-JavaScript Content-Type")
+    prefix = stripped[:16].lower()
+    if prefix.startswith(("<!doctype", "<html", "<?xml", "<head", "<body")):
+        report_failure(path, 0, status, ctype, "HTML/XML content returned instead of JavaScript")
+    if "javascript" not in ctype and "ecmascript" not in ctype:
+        report_failure(path, 0, status, ctype, "missing JavaScript Content-Type")
+
+
+with tempfile.TemporaryDirectory(prefix="studio-health-") as tmp_dir:
+    # 1. version.json and exact expected build ID
+    st, ct, ver_body = fetch(tmp_dir, "/version.json")
+    if "json" not in ct and not ver_body.lstrip().startswith("{"):
+        report_failure("/version.json", 0, st, ct, "unexpected Content-Type for version.json")
+    try:
+        ver = json.loads(ver_body)
+    except json.JSONDecodeError as exc:
+        report_failure("/version.json", 0, st, ct, f"invalid JSON in version.json: {exc.msg}")
+    actual_build_id = ver.get("buildId") if isinstance(ver, dict) else None
+    if actual_build_id != expected:
+        report_failure(
+            "/version.json",
+            0,
+            st,
+            ct,
+            f"buildId mismatch (expected={expected}, actual={actual_build_id!r})",
+        )
+
+    # 2. Homepage HTML and application mount element
+    st, ct, html_body = fetch(tmp_dir, "/")
+    if "text/html" not in ct:
+        report_failure("/", 0, st, ct, "homepage did not return text/html Content-Type")
+    if 'id="app"' not in html_body:
+        report_failure("/", 0, st, ct, 'homepage missing id="app" mount element')
     js_match = re.search(r'<script[^>]+src="(/assets/[^"]+\.js)"', html_body)
     if not js_match:
-        raise SystemExit(1)
+        report_failure("/", 0, st, ct, "homepage missing main /assets/*.js script reference")
     app_js = js_match.group(1)
 
-    st, ct, js_body = fetch(app_js)
-    if st != 200 or not is_js_response(ct, js_body):
-        raise SystemExit(1)
+    # 3. Main application JavaScript referenced by the homepage
+    st, ct, js_body = fetch(tmp_dir, app_js)
+    validate_js_response(app_js, st, ct, js_body)
 
-    st, ct, sw_body = fetch("/sw.js")
-    if st != 200 or not is_js_response(ct, sw_body) or "precacheAndRoute" not in sw_body:
-        raise SystemExit(1)
+    # 4. Service worker and precache marker
+    st, ct, sw_body = fetch(tmp_dir, "/sw.js")
+    validate_js_response("/sw.js", st, ct, sw_body)
+    if "precacheAndRoute" not in sw_body:
+        report_failure("/sw.js", 0, st, ct, "service worker missing precacheAndRoute marker")
     wb_match = re.search(r'(workbox-[A-Za-z0-9_-]+(?:\.js)?)', sw_body)
     if not wb_match:
-        raise SystemExit(1)
+        report_failure("/sw.js", 0, st, ct, "service worker missing workbox dependency reference")
     wb_file = wb_match.group(1)
     if not wb_file.endswith(".js"):
         wb_file += ".js"
 
-    st, ct, wb_body = fetch(f"/{wb_file}")
-    if st != 200 or not is_js_response(ct, wb_body):
-        raise SystemExit(1)
+    # 5. Referenced Workbox dependency
+    wb_path = f"/{wb_file}"
+    st, ct, wb_body = fetch(tmp_dir, wb_path)
+    validate_js_response(wb_path, st, ct, wb_body)
 
-    st, ct, reg_body = fetch("/registerSW.js")
-    if st != 200 or not is_js_response(ct, reg_body) or "serviceWorker" not in reg_body:
-        raise SystemExit(1)
+    # 6. Service worker registration script
+    st, ct, reg_body = fetch(tmp_dir, "/registerSW.js")
+    validate_js_response("/registerSW.js", st, ct, reg_body)
+    if "serviceWorker" not in reg_body:
+        report_failure("/registerSW.js", 0, st, ct, "registerSW.js missing serviceWorker marker")
 
-    st, ct, man_body = fetch("/manifest.webmanifest")
-    if st != 200:
-        raise SystemExit(1)
-    man = json.loads(man_body)
-    if not man.get("name") or not isinstance(man.get("icons"), list) or len(man["icons"]) == 0:
-        raise SystemExit(1)
-except Exception:
-    raise SystemExit(1)
+    # 7. PWA manifest and required fields
+    st, ct, man_body = fetch(tmp_dir, "/manifest.webmanifest")
+    try:
+        man = json.loads(man_body)
+    except json.JSONDecodeError as exc:
+        report_failure("/manifest.webmanifest", 0, st, ct, f"invalid JSON in manifest.webmanifest: {exc.msg}")
+    if (
+        not isinstance(man, dict)
+        or not man.get("name")
+        or not isinstance(man.get("icons"), list)
+        or len(man["icons"]) == 0
+    ):
+        report_failure("/manifest.webmanifest", 0, st, ct, "manifest.webmanifest missing required name or icons")
 PY
     then
       log "Health check passed: $expected"
