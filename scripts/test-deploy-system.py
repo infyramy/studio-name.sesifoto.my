@@ -662,13 +662,81 @@ with tarfile.open(bundle, 'r:gz') as tf:
             self.assertNotEqual(bad.returncode, 0, f"Expected failure for {rel}")
             p.unlink()
 
-    def test_12_node24_path_without_nvm_and_nvm_fallback_validation(self):
+    def _make_no_node_path(self, extra_dirs: list[Path] | None = None) -> str:
+        no_node_bin = Path(self.tmp.name) / f"no-node-bin-{id(extra_dirs)}"
+        no_node_bin.mkdir(exist_ok=True)
+        for cmd in (
+            "bash", "sh", "flock", "mktemp", "cat", "sha256sum", "python3",
+            "rsync", "curl", "sed", "sort", "basename", "dirname", "realpath",
+            "readlink", "mkdir", "rm", "chmod", "awk", "tr", "env", "id",
+            "chown", "date", "printf", "grep", "ln",
+        ):
+            found = shutil.which(cmd)
+            if found:
+                dst = no_node_bin / cmd
+                if not dst.exists():
+                    os.symlink(found, dst)
+        parts = [str(d) for d in (extra_dirs or [])] + [str(no_node_bin)]
+        return ":".join(parts)
+
+    def test_12_node24_discovery_numeric_order_broken_nvm_and_fallbacks(self):
         self.seed_legacy_dist("a")
         bid_a, rid_a = self.stage_incoming("a", 1, 1)
-        fake_nvm = Path(self.tmp.name) / "nvm"
-        fake_nvm.mkdir()
-        (fake_nvm / "nvm.sh").write_text('nvm() { return 3; }\n')
-        self.assertEqual(self.run_deploy(bid_a, rid_a, extra_env={"NVM_DIR": str(fake_nvm)}).returncode, 0)
+        real_node = shutil.which("node")
+        self.assertIsNotNone(real_node)
+
+        # 1) Node 24 already in PATH + broken nvm.sh (exits 3 on source) -> succeeds
+        broken_nvm = Path(self.tmp.name) / "broken-nvm"
+        broken_nvm.mkdir()
+        (broken_nvm / "nvm.sh").write_text("echo 'broken nvm' >&2\nreturn 3 2>/dev/null || exit 3\n")
+        res1 = self.run_deploy(bid_a, rid_a, extra_env={"NVM_DIR": str(broken_nvm)})
+        self.assertEqual(res1.returncode, 0, res1.stderr + res1.stdout)
+
+        # 2) No Node in PATH + multiple Node 24 versions under NVM (v24.2.0, v24.12.0, v24.24.0)
+        #    + broken nvm.sh + unusable latest v24.99.0 -> skips v24.99.0 and selects v24.24.0
+        nvm_multi = Path(self.tmp.name) / "nvm-multi"
+        nvm_multi.mkdir()
+        (nvm_multi / "nvm.sh").write_text("exit 3\n")
+        for ver in ("v24.2.0", "v24.12.0", "v24.24.0"):
+            bdir = nvm_multi / "versions" / "node" / ver / "bin"
+            bdir.mkdir(parents=True)
+            (bdir / "node").write_text(
+                f'#!/usr/bin/env bash\nif [[ "${{1:-}}" == "-p" ]]; then echo "24"; exit 0; fi\nexec {real_node!r} "$@"\n'
+            )
+            os.chmod(bdir / "node", 0o755)
+        # Unusable latest candidate v24.99.0 (exits 1)
+        bad_latest = nvm_multi / "versions" / "node" / "v24.99.0" / "bin"
+        bad_latest.mkdir(parents=True)
+        (bad_latest / "node").write_text("#!/usr/bin/env bash\nexit 1\n")
+        os.chmod(bad_latest / "node", 0o755)
+
+        no_node_path = self._make_no_node_path()
+        res2 = self.run_deploy("recover", extra_env={"PATH": no_node_path, "NVM_DIR": str(nvm_multi)})
+        self.assertEqual(res2.returncode, 0, res2.stderr + res2.stdout)
+        self.assertIn("v24.24.0/bin/node", res2.stdout)
+
+        # 3) Incorrect Node major (20) in PATH with valid Node 24 fallback under NVM -> succeeds
+        node20_dir = Path(self.tmp.name) / "node20-bin"
+        node20_dir.mkdir()
+        (node20_dir / "node").write_text('#!/usr/bin/env bash\nif [[ "${1:-}" == "-p" ]]; then echo "20"; exit 0; fi\nexit 1\n')
+        os.chmod(node20_dir / "node", 0o755)
+        res3 = self.run_deploy(
+            "recover",
+            extra_env={"PATH": self._make_no_node_path([node20_dir]), "NVM_DIR": str(nvm_multi)},
+        )
+        self.assertEqual(res3.returncode, 0, res3.stderr + res3.stdout)
+        self.assertIn("v24.24.0/bin/node", res3.stdout)
+
+        # 4) No valid Node 24 installation anywhere -> fails with actionable diagnostic
+        empty_nvm = Path(self.tmp.name) / "empty-nvm"
+        empty_nvm.mkdir()
+        res4 = self.run_deploy(
+            "recover",
+            extra_env={"PATH": self._make_no_node_path([node20_dir]), "NVM_DIR": str(empty_nvm)},
+        )
+        self.assertNotEqual(res4.returncode, 0)
+        self.assertIn("Node.js 24 is required", res4.stderr)
+        self.assertIn("stage=runtime_initialization", res4.stderr)
 
     def test_13_exact_github_actions_workflow_ssh_transaction(self):
         workflow_path = SCRIPTS_DIR.parent / ".github" / "workflows" / "deploy-production.yml"
@@ -740,9 +808,20 @@ with tarfile.open(bundle, 'r:gz') as tf:
         sha = hashlib.sha256(bundle.read_bytes()).hexdigest()
         (runner_dir / "bundle-out" / "release-bundle.tar.gz.sha256").write_text(f"{sha}  release-bundle.tar.gz\n")
 
+        # Set up NVM with v24.12.0 + v24.24.0 + broken nvm.sh (exit 3), and NO node in initial PATH!
+        real_node = shutil.which("node")
+        nvm_dir = Path(self.tmp.name) / "wf-nvm"
+        nvm_dir.mkdir()
+        (nvm_dir / "nvm.sh").write_text("exit 3\n")
+        for ver in ("v24.12.0", "v24.24.0"):
+            bdir = nvm_dir / "versions" / "node" / ver / "bin"
+            bdir.mkdir(parents=True)
+            os.symlink(real_node, bdir / "node")
+
         wf_env = self.env({
             "HOME": str(runner_dir),
-            "PATH": f"{mock_bin}:{os.environ['PATH']}",
+            "PATH": self._make_no_node_path([mock_bin]),
+            "NVM_DIR": str(nvm_dir),
             "SSH_HOST": "mock.local",
             "SSH_USER": "deploy",
             "BUILD_ID": bid_b,
@@ -751,9 +830,10 @@ with tarfile.open(bundle, 'r:gz') as tf:
         (runner_dir / ".ssh").mkdir()
         (runner_dir / ".ssh" / "deploy_key").write_text("mock-key")
 
-        # 1) Successful first legacy migration via exact workflow SSH step
+        # 1) Successful first legacy migration via exact workflow SSH step (with no node in PATH!)
         res_ok = subprocess.run(["bash", "-c", step_script], cwd=runner_dir, env=wf_env, capture_output=True, text=True)
         self.assertEqual(res_ok.returncode, 0, res_ok.stderr + res_ok.stdout)
+        self.assertIn("v24.24.0/bin/node", res_ok.stdout)
         self.assertEqual((self.root / "dist").resolve(), (self.root / "releases" / rid_b).resolve())
         self.assertTrue((self.root / f".dist-exchange-{rid_b}").is_dir())
         self.assertTrue((self.root / "tooling" / "current" / "deploy-production.sh").is_file())
