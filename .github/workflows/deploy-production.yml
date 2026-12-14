@@ -201,22 +201,42 @@ jobs:
 
           # shellcheck disable=SC2029
           REMOTE_SCRIPT="$(cat <<'REMOTE_EOF'
-          set -euo pipefail
+          set -Eeuo pipefail
           ROOT="$1"
           BUILD_ID="$2"
           RELEASE_ID="$3"
           BUNDLE_SHA256="$4"
+          BOOT_STAGE="bootstrap_init"
+          TMP_DIR=""
+          cleanup_tmp() {
+            local rc=$?
+            if [[ "$rc" -ne 0 ]]; then
+              echo "[BOOTSTRAP] Failed at stage=${BOOT_STAGE} (exit=${rc})" >&2
+            fi
+            if [[ -n "$TMP_DIR" && -d "$TMP_DIR" ]]; then
+              rm -rf "$TMP_DIR"
+            fi
+          }
+          trap cleanup_tmp EXIT
 
+          echo "[BOOTSTRAP] Starting remote transaction for ${RELEASE_ID}"
           [[ -d "$ROOT" && ! -L "$ROOT" ]]
+          BOOT_STAGE="lock_acquisition"
+          echo "[BOOTSTRAP] Acquiring deployment lock"
           exec 9>"$ROOT/.deploy.lock"
           flock -w 300 9
           mkdir -p "$ROOT/incoming"
           TMP_DIR="$(mktemp -d "$ROOT/incoming/.tx-${RELEASE_ID}.XXXXXX")"
           TMP_BUNDLE="$TMP_DIR/release-bundle.tar.gz"
-          trap 'rm -rf "$TMP_DIR"' EXIT
+          BOOT_STAGE="bundle_upload"
+          echo "[BOOTSTRAP] Receiving release bundle"
           cat > "$TMP_BUNDLE"
+          BOOT_STAGE="checksum_verification"
+          echo "[BOOTSTRAP] Verifying bundle SHA-256 checksum"
           echo "${BUNDLE_SHA256}  $TMP_BUNDLE" | sha256sum -c - >/dev/null
 
+          BOOT_STAGE="archive_validation"
+          echo "[BOOTSTRAP] Validating archive structure and extracting tooling"
           python3 - "$TMP_BUNDLE" "$TMP_DIR" <<'PY_BOOTSTRAP'
           import os, pathlib, shutil, sys, tarfile
           bundle, out_dir = pathlib.Path(sys.argv[1]), pathlib.Path(sys.argv[2])
@@ -258,6 +278,8 @@ jobs:
                   os.chmod(dest, 0o755 if norm.endswith(('.sh', '.py')) else 0o644)
           PY_BOOTSTRAP
 
+          BOOT_STAGE="deploy_engine"
+          echo "[BOOTSTRAP] Handing off to hardened deploy-production.sh"
           bash "$TMP_DIR/scripts/deploy-production.sh" deploy-bundle "$BUILD_ID" "$RELEASE_ID" "$BUNDLE_SHA256" < "$TMP_BUNDLE"
           REMOTE_EOF
           )"

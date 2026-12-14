@@ -11,14 +11,18 @@ SCRIPT_DIR="$(dirname "$(realpath "$0")")"
 MANAGER="$SCRIPT_DIR/manage-releases.py"
 DEFAULT_VERIFIER="$SCRIPT_DIR/verify-build.mjs"
 
+CURRENT_STAGE="runtime_initialization"
+
 log() {
   echo "[DEPLOY] $*"
 }
 
 fail() {
-  echo "[ERROR] $*" >&2
+  echo "[ERROR] (stage=${CURRENT_STAGE}) $*" >&2
   exit 1
 }
+
+trap 'rc=$?; echo "[ERROR] Aborted at stage=${CURRENT_STAGE} (exit=${rc})" >&2' ERR
 
 export NVM_DIR="${NVM_DIR:-/root/.nvm}"
 
@@ -28,12 +32,40 @@ node_major_version() {
   fi
 }
 
-if [[ "$(node_major_version)" != "24" ]] && [[ -s "$NVM_DIR/nvm.sh" ]]; then
-  set +u
-  source "$NVM_DIR/nvm.sh"
-  nvm use 24 >/dev/null
-  set -u
-fi
+resolve_node24() {
+  local current_major
+  current_major="$(node_major_version)"
+  if [[ "$current_major" == "24" ]]; then
+    log "Runtime check: using Node.js 24 from PATH ($(command -v node))"
+    return 0
+  fi
+
+  local nvm_nodes_dir="$NVM_DIR/versions/node"
+  if [[ -d "$nvm_nodes_dir" ]]; then
+    local ver_dir node_bin cand_major
+    while IFS= read -r ver_dir; do
+      [[ -n "$ver_dir" ]] || continue
+      node_bin="$nvm_nodes_dir/$ver_dir/bin/node"
+      if [[ -x "$node_bin" ]]; then
+        cand_major="$("$node_bin" -p 'process.versions.node.split(".")[0]' 2>/dev/null || true)"
+        if [[ "$cand_major" == "24" ]]; then
+          export PATH="$nvm_nodes_dir/$ver_dir/bin:$PATH"
+          log "Runtime check: using Node.js 24 from NVM ($node_bin)"
+          return 0
+        fi
+      fi
+    done < <(
+      for d in "$nvm_nodes_dir"/v24.*; do
+        [[ -d "$d" ]] || continue
+        basename "$d"
+      done | sed 's/^v//' | sort -t. -k1,1nr -k2,2nr -k3,3nr | sed 's/^/v/'
+    )
+  fi
+
+  fail "Node.js 24 is required (PATH node major: ${current_major:-none}; checked $nvm_nodes_dir)"
+}
+
+resolve_node24
 
 for cmd in node rsync curl flock python3; do
   command -v "$cmd" >/dev/null ||
@@ -43,6 +75,9 @@ done
 NODE_MAJOR="$(node_major_version)"
 [[ "$NODE_MAJOR" == "24" ]] ||
   fail "Node.js 24 is required (found: ${NODE_MAJOR:-none})"
+
+CURRENT_STAGE="lock_validation"
+log "Validating deployment root and acquiring exclusive lock"
 
 [[ -d "$ROOT" && ! -L "$ROOT" ]] || fail "Production root missing or symlink"
 [[ -d "$LIVE" ]] || fail "Live build missing"
@@ -637,6 +672,8 @@ fi
   fail "Invalid release ID"
 
 if [[ -n "$STREAM_BUNDLE_SHA256" ]]; then
+  CURRENT_STAGE="bundle_staging"
+  log "Staging verified bundle into incoming/$RELEASE_ID"
   [[ "$STREAM_BUNDLE_SHA256" =~ ^[a-f0-9]{64}$ ]] ||
     fail "Invalid bundle SHA-256"
   mkdir -p "$ROOT/incoming"
@@ -660,6 +697,7 @@ METADATA_CREATED=0
 ROLLBACK_VERIFIED=0
 PREVIOUS_BUILD_ID=""
 
+CURRENT_STAGE="pending_state_check"
 log "Checking previous deployment state"
 
 manage_release check-pending ||
@@ -790,6 +828,7 @@ if data.get("releaseId") != release_id or data.get("buildId") != build_id:
     raise SystemExit("Ready marker identity mismatch")
 PY
 
+CURRENT_STAGE="incoming_validation"
 log "Validating incoming build"
 
 BUILD_ID="$BUILD_ID" \
@@ -811,6 +850,7 @@ else
   PREVIOUS_RELEASE="$LIVE"
 fi
 
+CURRENT_STAGE="live_validation"
 log "Checking current live build"
 
 if [[ -L "$LIVE" ]]; then
@@ -824,6 +864,7 @@ fi
 health_check "$PREVIOUS_BUILD_ID" ||
   fail "Existing deployment is unhealthy"
 
+CURRENT_STAGE="release_preparation"
 log "Preparing new release"
 
 mkdir "$NEW_RELEASE"
@@ -859,6 +900,7 @@ log "Preserving new assets for rollback"
 
 merge_release_assets "$NEW_RELEASE" "$PREVIOUS_RELEASE"
 
+CURRENT_STAGE="activation"
 log "Recording activation intent"
 
 manage_release status "$RELEASE_ID" activated
@@ -871,16 +913,21 @@ ACTIVATION_STARTED=1
 atomic_exchange "$LIVE" "$EXCHANGE_PATH" ||
   fail "Atomic activation failed"
 
+CURRENT_STAGE="health_check"
 health_check "$BUILD_ID" ||
   fail "Deployment health check failed"
 
+CURRENT_STAGE="commit"
 manage_release status "$RELEASE_ID" successful
 COMMITTED=1
 
+CURRENT_STAGE="cleanup"
 log "Running post-deploy cleanup"
 if ! manage_release cleanup --apply; then
   log "[WARNING] Post-deploy cleanup failed; deployment remains committed"
 fi
+
+CURRENT_STAGE="completed"
 
 log "Deployment successful"
 log "Active release: $NEW_RELEASE"
