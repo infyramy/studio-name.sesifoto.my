@@ -6,6 +6,7 @@ import { useStudioStore } from "@/stores/studio";
 import { api } from "@/services/api";
 import { format } from "date-fns";
 import { useTranslation } from "@/composables/useTranslation";
+import { sanitizeExternalHttpUrl } from "@/utils/url";
 import PoweredBySesifoto from "@/components/PoweredBySesifoto.vue";
 import {
   ArrowLeft,
@@ -22,6 +23,8 @@ import {
   Copy,
   Check,
   CalendarPlus,
+  ExternalLink,
+  Images,
 } from "lucide-vue-next";
 
 const router = useRouter();
@@ -173,10 +176,11 @@ const searchBooking = async () => {
     // Normalize phone number
     const normalizedPhone = phone.value.replace(/[\s-]/g, "");
 
-    // Call API to lookup booking (api.ts already transforms to snake_case)
+    // Call API to lookup booking scoped to current studio
     const booking = await api.lookupBooking(
       bookingId.value.trim(),
       normalizedPhone,
+      studioStore.studio?.slug,
     );
 
     if (!booking) {
@@ -242,6 +246,11 @@ const getStatusBadge = (status?: string) => {
       return {
         text: t("confirmed"),
         class: "bg-green-100 text-green-800 border-green-200",
+      };
+    case "undelivered":
+      return {
+        text: t("undelivered"),
+        class: "bg-amber-100 text-amber-800 border-amber-200",
       };
     case "pending_payment":
     case "cart_hold":
@@ -321,6 +330,50 @@ const reset = () => {
   bookingQrUrl.value = "";
   error.value = "";
 };
+
+const deliveryLinks = computed(() => {
+  const booking = foundBooking.value;
+  if (!booking) return [] as Array<{ key: string; label?: string; url: string }>;
+
+  if (
+    booking.booking_status === "cancelled" ||
+    booking.booking_status === "cart_hold"
+  ) {
+    return [];
+  }
+
+  if (Array.isArray(booking.package_sessions) && booking.package_sessions.length > 0) {
+    const sessionItems = booking.package_sessions
+      .map((session: any, index: number) => {
+        if (
+          session.booking_status === "cancelled" ||
+          session.booking_status === "cart_hold"
+        ) {
+          return null;
+        }
+        const safeUrl = sanitizeExternalHttpUrl(session.photos_link);
+        if (!safeUrl) return null;
+        const setLabel = t("packageSetOf")
+          .replace("{n}", String(session.package_sequence || index + 1))
+          .replace("{m}", String(booking.package_sessions.length));
+        return {
+          key: session.id || String(index),
+          label: session.theme_name ? `${setLabel} · ${session.theme_name}` : setLabel,
+          url: safeUrl,
+        };
+      })
+      .filter((item: any): item is { key: string; label: string; url: string } => Boolean(item));
+
+    if (sessionItems.length > 0) {
+      return sessionItems;
+    }
+  }
+
+  const safePrimaryUrl = sanitizeExternalHttpUrl(booking.photos_link);
+  if (!safePrimaryUrl) return [];
+
+  return [{ key: booking.id || "primary", url: safePrimaryUrl }];
+});
 
 const getWhatsAppUrl = computed(() => {
   if (!studioStore.studio?.whatsapp || !foundBooking.value) return "";
@@ -706,6 +759,63 @@ onUnmounted(() => {
               </div>
             </div>
           </dl>
+        </section>
+
+        <!-- Photo Delivery Card -->
+        <section
+          v-if="deliveryLinks.length > 0"
+          class="space-y-3 rounded-2xl border border-[#E5E0D5] bg-white p-4"
+        >
+          <div class="flex items-start gap-3">
+            <div
+              class="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl bg-[#FAF8F4] text-neutral-900"
+            >
+              <Images class="h-5 w-5" />
+            </div>
+            <div class="min-w-0 flex-1 space-y-0.5">
+              <h3 class="text-sm font-semibold text-neutral-900">
+                {{ t("photoDelivery") }}
+              </h3>
+              <p class="text-xs text-gray-500">
+                {{ t("photoDeliveryDesc") }}
+              </p>
+            </div>
+          </div>
+
+          <a
+            v-if="deliveryLinks.length === 1 && !deliveryLinks[0]?.label"
+            :href="deliveryLinks[0].url"
+            target="_blank"
+            rel="noopener noreferrer"
+            class="flex h-11 w-full items-center justify-center gap-2 rounded-xl bg-neutral-900 px-4 text-sm font-medium text-white transition-colors hover:bg-neutral-800"
+          >
+            <span>{{ t("viewPhotos") }}</span>
+            <ExternalLink class="h-4 w-4" />
+          </a>
+
+          <div v-else class="space-y-2">
+            <div
+              v-for="item in deliveryLinks"
+              :key="item.key"
+              class="flex flex-col gap-2 rounded-xl bg-[#FAF8F4] p-3 sm:flex-row sm:items-center sm:justify-between"
+            >
+              <p
+                v-if="item.label"
+                class="min-w-0 flex-1 truncate text-xs font-medium text-neutral-800"
+              >
+                {{ item.label }}
+              </p>
+              <a
+                :href="item.url"
+                target="_blank"
+                rel="noopener noreferrer"
+                class="inline-flex h-10 shrink-0 items-center justify-center gap-2 rounded-xl bg-neutral-900 px-4 text-sm font-medium text-white transition-colors hover:bg-neutral-800"
+              >
+                <span>{{ t("viewPhotos") }}</span>
+                <ExternalLink class="h-4 w-4" />
+              </a>
+            </div>
+          </div>
         </section>
 
         <!-- Card 2: Customer Details & Payment Summary -->

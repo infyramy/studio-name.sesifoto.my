@@ -17,6 +17,7 @@ import type {
   BookingPackage,
 } from "@/types";
 import { getStudioSlugFromSubdomain } from "@/utils/slug";
+import { sanitizeExternalHttpUrl } from "@/utils/url";
 
 // API base URL - uses environment variable or defaults to localhost
 const API_BASE = import.meta.env.VITE_API_URL || "http://localhost:3000";
@@ -917,14 +918,16 @@ export const api = {
     }));
   },
 
-  // Lookup booking by booking number and phone (for check booking page)
+  // Lookup booking by booking number and phone scoped to current studio
   async lookupBooking(
     bookingNumber: string,
     phone: string,
+    studioSlug?: string,
   ): Promise<Booking | null> {
     try {
+      const slug = studioSlug?.trim() || getStudioSlug();
       const data = await apiFetch(
-        `/public/bookings/lookup?bookingNumber=${encodeURIComponent(
+        `/public/studio/${encodeURIComponent(slug)}/bookings/lookup?bookingNumber=${encodeURIComponent(
           bookingNumber,
         )}&phone=${encodeURIComponent(phone)}`,
       );
@@ -977,6 +980,7 @@ export const api = {
         payment_status: data.paymentStatus as any,
         booking_status: data.bookingStatus as any,
         check_in_token: data.checkInToken,
+        photos_link: sanitizeExternalHttpUrl(data.photosLink),
         cart_hold_expires_at: data.cartHoldExpiresAt || null,
         created_at: data.createdAt || new Date().toISOString(),
         updated_at: new Date().toISOString(),
@@ -1006,6 +1010,8 @@ export const api = {
               package_sequence: session.packageSequence,
               payment_status: session.paymentStatus,
               total_amount: session.totalAmount,
+              booking_status: session.bookingStatus,
+              photos_link: sanitizeExternalHttpUrl(session.photosLink),
             }))
           : null,
       };
@@ -1190,5 +1196,8 @@ export const getBookingById = async (
   return booking;
 };
 
-export const lookupBooking = (bookingNumber: string, phone: string) =>
-  api.lookupBooking(bookingNumber, phone);
+export const lookupBooking = (
+  bookingNumber: string,
+  phone: string,
+  studioSlug?: string,
+) => api.lookupBooking(bookingNumber, phone, studioSlug);
