@@ -335,6 +335,7 @@ export interface Booking {
     | "completed"
     | "cancelled";
   check_in_token?: string;
+  photos_link?: string | null;
   cart_hold_expires_at: string | null;
   created_at: string;
   updated_at: string;
@@ -354,6 +355,8 @@ export interface Booking {
     package_sequence: number | null;
     payment_status: string;
     total_amount: number;
+    booking_status?: string;
+    photos_link?: string | null;
   }> | null;
 }
 
