@@ -70,7 +70,10 @@ jobs:
           BUILD_ID: ${{ steps.meta.outputs.commit_sha }}
 
       - name: Run deployment regression tests
-        run: python3 scripts/test-deploy-system.py
+        run: |
+          node --check .github/scripts/notify-telegram.mjs
+          node scripts/test-notify-telegram.mjs
+          python3 scripts/test-deploy-system.py
 
   verify-and-deploy:
     if: (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && github.ref == 'refs/heads/main'
@@ -129,7 +132,10 @@ jobs:
           BUILD_ID: ${{ steps.meta.outputs.commit_sha }}
 
       - name: Run deployment regression tests
-        run: python3 scripts/test-deploy-system.py
+        run: |
+          node --check .github/scripts/notify-telegram.mjs
+          node scripts/test-notify-telegram.mjs
+          python3 scripts/test-deploy-system.py
 
       - name: Package verified release bundle (artifact-free)
         run: |

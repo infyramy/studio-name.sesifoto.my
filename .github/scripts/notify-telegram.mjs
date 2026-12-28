@@ -15,7 +15,8 @@ const CHAT_ID_RE = /^-?[0-9]+$|^@[A-Za-z0-9_]{5,}$/;
 const COMMIT_CONVENTIONAL_RE = /^([a-zA-Z]+)(?:\(([^)]+)\))?!?\s*:\s*(.+)$/;
 const MERGE_PR_RE = /^Merge pull request #(\d+)\b/i;
 const SQUASH_PR_RE = /\s+\(#(\d+)\)$/;
-const NOISE_SUBJECT_RE = /^(Merge (branch|remote-tracking branch|tag)\b|WIP\b|Revert\s+")/i;
+const GITHUB_REVERT_RE = /^Revert\s+"(.+)"$/i;
+const NOISE_SUBJECT_RE = /^(Merge (branch|remote-tracking branch|tag)\b|WIP\b)/i;
 
 const MAINTENANCE_SCOPES = new Set([
   "ci",
@@ -144,6 +145,23 @@ export function classifyChange(rawTitle) {
   const { text: withoutPr, prNumber: suffixPr } = stripPrSuffix(rawTitle);
   const cleaned = withoutPr.replace(/\s+/g, " ").trim();
   if (!cleaned) return null;
+
+  const revertMatch = cleaned.match(GITHUB_REVERT_RE);
+  if (revertMatch) {
+    const inner = revertMatch[1].trim();
+    const innerConv = inner.match(COMMIT_CONVENTIONAL_RE);
+    const cleanInner = innerConv
+      ? (innerConv[2] && !MAINTENANCE_SCOPES.has(innerConv[2].trim().toLowerCase())
+          ? `${capitalizeFirst(innerConv[2].trim())}: ${innerConv[3].trim()}`
+          : innerConv[3].trim())
+      : inner;
+    return {
+      category: null,
+      scope: null,
+      text: truncatePlainText(`Reverted: "${cleanInner}"`),
+      prNumber: suffixPr,
+    };
+  }
 
   const match = cleaned.match(COMMIT_CONVENTIONAL_RE);
   if (!match) {
@@ -278,6 +296,47 @@ async function githubGetJson(url, token, fetchImpl, timeoutMs = DEFAULT_TIMEOUT_
     throw err;
   }
   return res.json();
+}
+
+export async function checkPriorAttemptSucceeded({
+  ownerRepo,
+  currentRunId,
+  currentAttempt,
+  deployJobName = "verify-and-deploy",
+  githubToken,
+  apiBaseUrl = "https://api.github.com",
+  fetchImpl = globalThis.fetch,
+  timeoutMs = DEFAULT_TIMEOUT_MS,
+}) {
+  const attemptNum = Number(currentAttempt);
+  if (!Number.isInteger(attemptNum) || attemptNum <= 1) {
+    return { priorSucceeded: false, reason: "first_attempt" };
+  }
+  if (!ownerRepo || !currentRunId || !githubToken || typeof fetchImpl !== "function") {
+    return { priorSucceeded: null, reason: "missing_github_context" };
+  }
+
+  const base = apiBaseUrl.replace(/\/+$/, "");
+  const startAttempt = Math.max(1, attemptNum - 5);
+  try {
+    for (let attempt = attemptNum - 1; attempt >= startAttempt; attempt -= 1) {
+      const jobsUrl =
+        `${base}/repos/${ownerRepo}/actions/runs/${encodeURIComponent(String(currentRunId))}` +
+        `/attempts/${attempt}/jobs?per_page=100`;
+      const jobsData = await githubGetJson(jobsUrl, githubToken, fetchImpl, timeoutMs);
+      const jobs = Array.isArray(jobsData?.jobs) ? jobsData.jobs : [];
+      const deployJob = jobs
+        .filter((j) => j && j.name === deployJobName && j.status === "completed")
+        .at(-1);
+      if (deployJob && deployJob.conclusion === "success") {
+        return { priorSucceeded: true, succeededAttempt: attempt, reason: "rerun_after_success" };
+      }
+    }
+    return { priorSucceeded: false, reason: "prior_attempts_not_successful" };
+  } catch (err) {
+    const status = err?.status ? `http_${err.status}` : "api_error";
+    return { priorSucceeded: null, reason: status };
+  }
 }
 
 export async function resolvePreviousDeployedSha({
@@ -756,6 +815,7 @@ export async function runNotification(options) {
   const currentSha = normalizeSha(env.COMMIT_SHA) || normalizeSha(env.GITHUB_SHA) || "";
   const releaseId = env.RELEASE_ID || "";
   const runId = env.GITHUB_RUN_ID || "";
+  const runAttempt = env.GITHUB_RUN_ATTEMPT || "1";
   const runUrl =
     env.RUN_URL ||
     (env.GITHUB_SERVER_URL && ownerRepo && runId
@@ -770,16 +830,32 @@ export async function runNotification(options) {
 
   if (deployResult === "success") {
     if (!previousSha) {
-      const resolved = await resolvePreviousDeployedSha({
+      const attemptCheck = await checkPriorAttemptSucceeded({
         ownerRepo,
-        workflowFile,
-        branch,
-        deployJobName,
         currentRunId: runId,
+        currentAttempt: runAttempt,
+        deployJobName,
         githubToken,
         fetchImpl,
       });
-      previousSha = resolved.previousSha;
+
+      if (attemptCheck.priorSucceeded === true) {
+        previousSha = currentSha || null;
+      } else if (attemptCheck.priorSucceeded === false) {
+        const resolved = await resolvePreviousDeployedSha({
+          ownerRepo,
+          workflowFile,
+          branch,
+          deployJobName,
+          currentRunId: runId,
+          githubToken,
+          fetchImpl,
+        });
+        previousSha = resolved.previousSha;
+      } else {
+        // Could not verify prior attempts on a rerun (e.g., 403/network error): fail closed to neutral fallback
+        previousSha = null;
+      }
     }
 
     changeResult = await collectChanges({

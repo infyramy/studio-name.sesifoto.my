@@ -7,6 +7,7 @@ import path from "node:path";
 import {
   MAX_TELEGRAM_LENGTH,
   buildTelegramMessage,
+  checkPriorAttemptSucceeded,
   classifyChange,
   collectChanges,
   escapeHtml,
@@ -82,6 +83,15 @@ async function runTests() {
   assert.equal(classifyChange("perf(images): lazy load portfolio gallery").category, "Improved");
   assert.equal(classifyChange("Harden Studio production deployment").category, null);
   assert.equal(classifyChange("feat(portal): add receipt download (#42)").prNumber, 42);
+  // Revert commits must NOT be silently dropped and must not claim the reverted feature is active
+  {
+    const rev = classifyChange('Revert "feat(bookings): show delivered photos in booking lookup" (#15)');
+    assert.ok(rev !== null, "GitHub Revert commit must not be ignored");
+    assert.equal(rev.category, null);
+    assert.equal(rev.prNumber, 15);
+    assert.ok(rev.text.startsWith("Reverted:"));
+    assert.ok(rev.text.includes("Bookings: show delivered photos"));
+  }
 
   // 3. resolvePreviousDeployedSha ignores PR, failed, cancelled, and skipped-deploy runs; accepts workflow_dispatch
   {
@@ -418,7 +428,146 @@ async function runTests() {
     assertValidTelegramHtml(postedBody.text);
   }
 
-  console.log("ALL notify-telegram tests passed (11/11 suites).");
+  // 12. Rerun of an already-successful run (run_attempt=2, attempt 1 succeeded) emits neutral same-SHA redeploy notice
+  {
+    const repo2 = makeTempGitRepo();
+    try {
+      fs.writeFileSync(path.join(repo2.dir, "r.txt"), "1\n");
+      repo2.git("add", "r.txt");
+      repo2.git("commit", "-m", "feat(booking): initial feature");
+      const shaPrev = repo2.git("rev-parse", "HEAD");
+      fs.writeFileSync(path.join(repo2.dir, "r.txt"), "2\n");
+      repo2.git("add", "r.txt");
+      repo2.git("commit", "-m", 'Revert "feat(booking): initial feature"');
+      const shaCurr = repo2.git("rev-parse", "HEAD");
+
+      // 12a. Rerunning an already-succeeded run (attempt 1 had verify-and-deploy: success) -> same-SHA notice, no repeat
+      let postedRerunSuccess = null;
+      const resRerunSuccess = await runNotification({
+        env: {
+          TELEGRAM_BOT_TOKEN: FAKE_TOKEN,
+          TELEGRAM_CHAT_ID: FAKE_CHAT,
+          GITHUB_REPOSITORY: "infyramy/studio-name.sesifoto.my",
+          DEPLOY_RESULT: "success",
+          COMMIT_SHA: shaCurr,
+          RELEASE_ID: `${shaCurr}-500-2`,
+          GITHUB_RUN_ID: "500",
+          GITHUB_RUN_ATTEMPT: "2",
+          GITHUB_SERVER_URL: "https://github.com",
+          GITHUB_TOKEN: "ghs_test",
+        },
+        cwd: repo2.dir,
+        now: FIXED_NOW,
+        fetchImpl: async (url, init) => {
+          if (url.includes("/runs/500/attempts/1/jobs")) {
+            return mockJsonResponse({
+              jobs: [{ name: "verify-and-deploy", status: "completed", conclusion: "success" }],
+            });
+          }
+          if (url.includes("api.telegram.org")) {
+            postedRerunSuccess = JSON.parse(init.body);
+            return mockJsonResponse({ ok: true, result: { message_id: 88 } });
+          }
+          throw new Error(`Unexpected API call during successful rerun: ${url}`);
+        },
+        logger: { warn: () => {}, log: () => {} },
+      });
+      assert.equal(resRerunSuccess.sent, true);
+      assert.equal(resRerunSuccess.changeResult.status, "same_sha");
+      assert.ok(postedRerunSuccess.text.includes("no new code changes"));
+      assert.ok(!postedRerunSuccess.text.includes("Reverted:"));
+
+      // 12b. Rerunning a previously FAILED run (attempt 1 failed) -> resolves shaPrev and summarizes shaCurr revert commit
+      let postedRerunFailed = null;
+      const resRerunFailed = await runNotification({
+        env: {
+          TELEGRAM_BOT_TOKEN: FAKE_TOKEN,
+          TELEGRAM_CHAT_ID: FAKE_CHAT,
+          GITHUB_REPOSITORY: "infyramy/studio-name.sesifoto.my",
+          DEPLOY_RESULT: "success",
+          COMMIT_SHA: shaCurr,
+          RELEASE_ID: `${shaCurr}-501-2`,
+          GITHUB_RUN_ID: "501",
+          GITHUB_RUN_ATTEMPT: "2",
+          GITHUB_SERVER_URL: "https://github.com",
+          GITHUB_TOKEN: "ghs_test",
+        },
+        cwd: repo2.dir,
+        now: FIXED_NOW,
+        fetchImpl: async (url, init) => {
+          if (url.includes("/runs/501/attempts/1/jobs")) {
+            return mockJsonResponse({
+              jobs: [{ name: "verify-and-deploy", status: "completed", conclusion: "failure" }],
+            });
+          }
+          if (url.includes("/actions/workflows/deploy-production.yml/runs?")) {
+            return mockJsonResponse({
+              workflow_runs: [
+                { id: 499, event: "push", head_branch: "main", conclusion: "success", head_sha: shaPrev },
+              ],
+            });
+          }
+          if (url.includes("/runs/499/jobs")) {
+            return mockJsonResponse({
+              jobs: [{ name: "verify-and-deploy", status: "completed", conclusion: "success" }],
+            });
+          }
+          if (url.includes(`/commits/${shaCurr}/pulls`)) {
+            return mockJsonResponse([]);
+          }
+          if (url.includes("api.telegram.org")) {
+            postedRerunFailed = JSON.parse(init.body);
+            return mockJsonResponse({ ok: true, result: { message_id: 89 } });
+          }
+          throw new Error(`Unexpected URL: ${url}`);
+        },
+        logger: { warn: () => {}, log: () => {} },
+      });
+      assert.equal(resRerunFailed.sent, true);
+      assert.equal(resRerunFailed.changeResult.status, "ok");
+      assert.ok(postedRerunFailed.text.includes("Reverted:"));
+      assert.ok(!postedRerunFailed.text.includes("<b>Added:</b>"));
+      assertValidTelegramHtml(postedRerunFailed.text);
+
+      // 12c. Rerun with 403 on attempts API -> fail closed to neutral unavailable fallback (never guesses HEAD~1)
+      let postedRerunForbidden = null;
+      const resRerunForbidden = await runNotification({
+        env: {
+          TELEGRAM_BOT_TOKEN: FAKE_TOKEN,
+          TELEGRAM_CHAT_ID: FAKE_CHAT,
+          GITHUB_REPOSITORY: "infyramy/studio-name.sesifoto.my",
+          DEPLOY_RESULT: "success",
+          COMMIT_SHA: shaCurr,
+          RELEASE_ID: `${shaCurr}-502-2`,
+          GITHUB_RUN_ID: "502",
+          GITHUB_RUN_ATTEMPT: "2",
+          GITHUB_SERVER_URL: "https://github.com",
+          GITHUB_TOKEN: "ghs_test",
+        },
+        cwd: repo2.dir,
+        now: FIXED_NOW,
+        fetchImpl: async (url, init) => {
+          if (url.includes("/attempts/")) {
+            return mockJsonResponse({ message: "Forbidden" }, 403);
+          }
+          if (url.includes("api.telegram.org")) {
+            postedRerunForbidden = JSON.parse(init.body);
+            return mockJsonResponse({ ok: true, result: { message_id: 90 } });
+          }
+          throw new Error(`Unexpected URL: ${url}`);
+        },
+        logger: { warn: () => {}, log: () => {} },
+      });
+      assert.equal(resRerunForbidden.sent, true);
+      assert.equal(resRerunForbidden.changeResult.status, "no_baseline");
+      assert.ok(postedRerunForbidden.text.includes("Change summary unavailable"));
+      assertValidTelegramHtml(postedRerunForbidden.text);
+    } finally {
+      repo2.cleanup();
+    }
+  }
+
+  console.log("ALL notify-telegram tests passed (12/12 suites).");
 
   // Print sample formatted messages for visual verification
   console.log("\n=== SAMPLE SUCCESS MESSAGE ===");
